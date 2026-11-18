@@ -106,6 +106,31 @@ export function fitHeight(r: Raster, H: number): Raster {
   return scaleTo(r, Math.max(1, Math.round((r.w * H) / r.h)), H);
 }
 
+export function shiftY(r: Raster, dy: number): Raster {
+  if (!dy) return r;
+  const out = empty(r.w, r.h);
+  for (let y = 0; y < r.h; y++) {
+    const sy = y - dy;
+    if (sy < 0 || sy >= r.h) continue;
+    for (let x = 0; x < r.w; x++) out.pix[y * r.w + x] = r.pix[sy * r.w + x] ?? null;
+  }
+  return out;
+}
+
+/** Fit a top or height image into w×h. A real aspect mismatch is scaled evenly and padded, nose pinned to the bottom. */
+export function placePlan(r: Raster, w: number, h: number): { raster: Raster; padded: boolean } {
+  if (r.w === w && r.h === h) return { raster: r, padded: false };
+  const sx = w / r.w;
+  const sy = h / r.h;
+  const err = Math.abs(Math.log(sx) - Math.log(Math.max(sy, 1e-6)));
+  if (err <= 0.04) return { raster: scaleTo(r, w, h), padded: false };
+  const s = Math.min(sx, sy);
+  const nw = Math.max(1, Math.min(w, Math.round(r.w * s)));
+  const nh = Math.max(1, Math.min(h, Math.round(r.h * s)));
+  const scaled = nw === r.w && nh === r.h ? r : scaleTo(r, nw, nh);
+  return { raster: padTo(scaled, w, h, "center", "bottom"), padded: true };
+}
+
 function dist(a: RGB, b: RGB) {
   return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
 }

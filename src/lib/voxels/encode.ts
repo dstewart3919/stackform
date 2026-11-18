@@ -148,6 +148,32 @@ export function sliceSheetCanvas(built: BuiltModel) {
   return canvas;
 }
 
+export function blankSheetCanvas() {
+  const cellW = 96;
+  const cellH = 80;
+  const labels = ["SIDE  nose left", "FRONT", "BACK  from behind", "TOP  rear up", "HEIGHT  white=tall"];
+  const canvas = document.createElement("canvas");
+  canvas.width = labels.length * cellW;
+  canvas.height = cellH + 18;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return canvas;
+  ctx.fillStyle = "#141614";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.font = "10px ui-monospace, monospace";
+  labels.forEach((label, i) => {
+    const x = i * cellW;
+    ctx.fillStyle = "#1c221c";
+    ctx.fillRect(x + 4, 4, cellW - 8, cellH - 8);
+    ctx.strokeStyle = "#2a342a";
+    ctx.strokeRect(x + 10, 16, cellW - 20, cellH - 32);
+    ctx.fillStyle = "#6faf62";
+    ctx.fillRect(x + 10, cellH - 18, cellW - 20, 1);
+    ctx.fillStyle = "#c5d0c2";
+    ctx.fillText(label, x + 8, cellH + 12);
+  });
+  return canvas;
+}
+
 export function canvasPng(canvas: HTMLCanvasElement) {
   return new Promise<Uint8Array>((resolve, reject) => {
     canvas.toBlob(async (blob) => {

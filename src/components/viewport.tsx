@@ -3,7 +3,7 @@ import * as THREE from "three";
 import { OrbitControls } from "three/addons/controls/OrbitControls.js";
 import { meshArrays } from "@/lib/voxels/mesh";
 import { rasterToCanvas } from "@/lib/voxels/raster";
-import type { BuiltModel, Raster } from "@/lib/voxels/types";
+import type { BuiltModel, Raster, RGB } from "@/lib/voxels/types";
 
 export type Snap = "orbit" | "front" | "side" | "top";
 export type StageMode = "solid" | "vertical" | "horizontal" | "cubes";
@@ -15,19 +15,27 @@ export function Viewport({
   mode,
   snap,
   resetKey,
+  erase = false,
+  onErase,
 }: {
   built: BuiltModel;
   mode: StageMode;
   snap: Snap;
   resetKey: string;
+  erase?: boolean;
+  onErase?: (x: number, y: number, z: number) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const builtRef = useRef(built);
   const modeRef = useRef(mode);
   const snapRef = useRef(snap);
+  const eraseRef = useRef(erase);
+  const onEraseRef = useRef(onErase);
   builtRef.current = built;
   modeRef.current = mode;
   snapRef.current = snap;
+  eraseRef.current = erase;
+  onEraseRef.current = onErase;
 
   useEffect(() => {
     const el = host.current;
@@ -85,28 +93,27 @@ export function Viewport({
       const stage = modeRef.current;
       const radius = Math.hypot(bounds.w, bounds.h, bounds.d) * 0.5;
       const dist = Math.max(8, radius / Math.sin((32 * Math.PI) / 360) * 0.92);
-      const targetY =
-        stage === "horizontal" ? 0 : stage === "vertical" ? bounds.h * 0.48 : Math.max(bounds.h * 0.34, 1);
+      const targetY = stage === "vertical" ? bounds.h * 0.45 : stage === "horizontal" ? bounds.h * 0.48 : Math.max(bounds.h * 0.34, 1);
       const target = new THREE.Vector3(0, targetY, 0);
       const pos =
         kind === "front"
-          ? stage === "horizontal"
-            ? new THREE.Vector3(0, dist * 0.04, dist)
-            : stage === "vertical"
+          ? stage === "vertical"
+            ? new THREE.Vector3(0, targetY, -dist)
+            : stage === "horizontal"
               ? new THREE.Vector3(0, targetY + dist * 0.55, -dist * 0.72)
               : new THREE.Vector3(0, bounds.h * 0.45, -dist)
           : kind === "side"
-            ? stage === "horizontal"
-              ? new THREE.Vector3(dist, dist * 0.06, dist * 0.2)
-              : stage === "vertical"
+            ? stage === "vertical"
+              ? new THREE.Vector3(-dist, targetY, dist * 0.12)
+              : stage === "horizontal"
                 ? new THREE.Vector3(-dist * 0.85, targetY + dist * 0.5, dist * 0.08)
                 : new THREE.Vector3(-dist, bounds.h * 0.42, dist * 0.08)
             : kind === "top"
               ? new THREE.Vector3(0.01, dist * 1.15, 0.01)
-              : stage === "vertical"
+              : stage === "horizontal"
                 ? new THREE.Vector3(-dist * 0.38, targetY + dist * 0.82, -dist * 0.42)
-                : stage === "horizontal"
-                  ? new THREE.Vector3(dist * 0.04, dist * 0.18, dist)
+                : stage === "vertical"
+                  ? new THREE.Vector3(-dist * 0.55, targetY + dist * 0.42, -dist * 0.9)
                   : new THREE.Vector3(-dist * 0.62, dist * 0.42, -dist * 0.92);
       camera.position.copy(pos);
       controls.target.copy(target);
@@ -154,64 +161,68 @@ export function Viewport({
       return tex;
     };
 
-    const addLayers = (axis: "vertical" | "horizontal") => {
+    const addStack = (planes: Raster[], axis: "y" | "z") => {
       const model = builtRef.current;
-      const layers = model.slices.filter((layer) => layer.pix.some(Boolean));
+      const layers = planes.filter((layer) => layer.pix.some(Boolean));
       if (!layers.length) {
         bounds = { w: model.w, h: model.h, d: model.d };
         return;
       }
-      if (axis === "vertical") {
-        const gap = 1.65;
-        const width = Math.max(...layers.map((layer) => layer.w));
-        const depth = Math.max(...layers.map((layer) => layer.h));
-        layers.forEach((layer, index) => {
-          const tex = sliceTexture(layer);
-          const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, alphaTest: 0.35, side: THREE.DoubleSide });
-          const geo = new THREE.PlaneGeometry(layer.w, layer.h);
-          const mesh = new THREE.Mesh(geo, mat);
-          mesh.rotation.x = -Math.PI / 2;
-          mesh.position.set(0, index * gap, 0);
-          group.add(mesh);
-          owned.push(tex, mat, geo);
-        });
-        bounds = { w: width, h: Math.max(gap, (layers.length - 1) * gap + 1), d: depth };
-        return;
-      }
-      const cols = Math.max(1, Math.ceil(Math.sqrt(layers.length)));
-      const rows = Math.ceil(layers.length / cols);
-      const cellW = Math.max(...layers.map((layer) => layer.w));
-      const cellH = Math.max(...layers.map((layer) => layer.h));
-      const gap = Math.max(2, Math.round(Math.max(cellW, cellH) * 0.08));
-      const gridW = cols * cellW + (cols - 1) * gap;
-      const gridH = rows * cellH + (rows - 1) * gap;
+      const gap = 1.65;
+      const width = Math.max(...layers.map((layer) => layer.w));
+      const height = Math.max(...layers.map((layer) => layer.h));
       layers.forEach((layer, index) => {
-        const col = index % cols;
-        const row = Math.floor(index / cols);
         const tex = sliceTexture(layer);
         const mat = new THREE.MeshBasicMaterial({ map: tex, transparent: true, alphaTest: 0.35, side: THREE.DoubleSide });
         const geo = new THREE.PlaneGeometry(layer.w, layer.h);
         const mesh = new THREE.Mesh(geo, mat);
-        const x = col * (cellW + gap) + cellW / 2 - gridW / 2;
-        const y = (rows - 1 - row) * (cellH + gap) + cellH / 2 - gridH / 2;
-        mesh.position.set(x, y, 0);
+        if (axis === "y") {
+          mesh.rotation.x = -Math.PI / 2;
+          mesh.position.set(0, index * gap, 0);
+        } else {
+          mesh.position.set(0, layer.h / 2, (index - (layers.length - 1) / 2) * gap);
+        }
         group.add(mesh);
         owned.push(tex, mat, geo);
       });
-      bounds = { w: gridW, h: gridH, d: Math.max(4, Math.min(gridW, gridH) * 0.04) };
+      bounds =
+        axis === "y"
+          ? { w: width, h: Math.max(gap, (layers.length - 1) * gap + 1), d: height }
+          : { w: width, h: height, d: Math.max(gap, (layers.length - 1) * gap + 1) };
+    };
+
+    const xySlices = (model: BuiltModel): Raster[] => {
+      const H = model.slices.length;
+      const W = model.w;
+      const out: Raster[] = [];
+      for (let z = 0; z < model.d; z++) {
+        const pix: (RGB | null)[] = new Array(W * H).fill(null);
+        let any = false;
+        for (let y = 0; y < H; y++) {
+          const src = model.slices[y];
+          if (!src || z >= src.h) continue;
+          for (let x = 0; x < W && x < src.w; x++) {
+            const color = src.pix[z * src.w + x];
+            if (!color) continue;
+            pix[(H - 1 - y) * W + x] = color;
+            any = true;
+          }
+        }
+        if (any) out.push({ w: W, h: H, pix });
+      }
+      return out;
     };
 
     const rebuild = () => {
       clearOwned();
       const kind = modeRef.current;
       if (kind === "cubes") addSolid(true);
-      else if (kind === "vertical") addLayers("vertical");
-      else if (kind === "horizontal") addLayers("horizontal");
+      else if (kind === "horizontal") addStack(builtRef.current.slices, "y");
+      else if (kind === "vertical") addStack(xySlices(builtRef.current), "z");
       else addSolid(false);
       const span = Math.max(bounds.w, bounds.d, 8);
-      const floor = kind !== "horizontal";
-      shadow.visible = floor;
-      grid.visible = floor;
+      shadow.visible = true;
+      grid.visible = true;
       shadow.scale.set(span * 1.2, span * 1.2, 1);
       grid.scale.set(Math.max(1, span / 18), 1, Math.max(1, span / 18));
     };
@@ -219,7 +230,36 @@ export function Viewport({
     const stopSpin = () => {
       spin = false;
     };
-    renderer.domElement.addEventListener("pointerdown", stopSpin);
+    const raycaster = new THREE.Raycaster();
+    let pointerX = 0;
+    let pointerY = 0;
+    const onPointerDown = (event: PointerEvent) => {
+      pointerX = event.clientX;
+      pointerY = event.clientY;
+      stopSpin();
+    };
+    const onPointerUp = (event: PointerEvent) => {
+      if (!eraseRef.current || modeRef.current !== "solid") return;
+      if (Math.hypot(event.clientX - pointerX, event.clientY - pointerY) > 6) return;
+      const rect = renderer.domElement.getBoundingClientRect();
+      const ndc = new THREE.Vector2(
+        ((event.clientX - rect.left) / Math.max(1, rect.width)) * 2 - 1,
+        -((event.clientY - rect.top) / Math.max(1, rect.height)) * 2 + 1,
+      );
+      raycaster.setFromCamera(ndc, camera);
+      const hit = raycaster.intersectObjects(group.children, false)[0];
+      if (!hit?.face) return;
+      const local = (hit.object as THREE.Mesh).worldToLocal(hit.point.clone());
+      local.addScaledVector(hit.face.normal.clone().normalize(), -0.2);
+      const x = Math.floor(local.x);
+      const y = Math.floor(local.y);
+      const z = Math.floor(local.z);
+      const model = builtRef.current;
+      if (x < 0 || y < 0 || z < 0 || x >= model.w || y >= model.h || z >= model.d) return;
+      onEraseRef.current?.(x, y, z);
+    };
+    renderer.domElement.addEventListener("pointerdown", onPointerDown);
+    renderer.domElement.addEventListener("pointerup", onPointerUp);
     controls.addEventListener("start", stopSpin);
 
     resize();
@@ -231,14 +271,21 @@ export function Viewport({
     const loop = (now: number) => {
       const dt = Math.min(0.05, (now - last) / 1000);
       last = now;
-      if (spin && modeRef.current !== "horizontal") group.rotation.y += dt * 0.35;
+      if (spin) group.rotation.y += dt * 0.35;
       controls.update();
       renderer.render(scene, camera);
       frameId = requestAnimationFrame(loop);
     };
     frameId = requestAnimationFrame(loop);
 
-    const api = { rebuild, frame: frameCamera };
+    const api = {
+      rebuild,
+      frame: frameCamera,
+      setErase(on: boolean) {
+        controls.enableRotate = !on;
+        controls.enablePan = !on;
+      },
+    };
     el.dataset.ready = "1";
     (el as HTMLDivElement & { __stack?: typeof api }).__stack = api;
 
@@ -250,6 +297,8 @@ export function Viewport({
       shadow.geometry.dispose();
       (shadow.material as THREE.Material).dispose();
       shadowTex.dispose();
+      renderer.domElement.removeEventListener("pointerdown", onPointerDown);
+      renderer.domElement.removeEventListener("pointerup", onPointerUp);
       renderer.dispose();
       renderer.domElement.remove();
     };
@@ -270,6 +319,15 @@ export function Viewport({
       | null;
     el?.__stack?.frame(snap);
   }, [snap, resetKey, mode]);
+
+  useEffect(() => {
+    const el = host.current as
+      | (HTMLDivElement & { __stack?: { setErase?: (on: boolean) => void } })
+      | null;
+    el?.__stack?.setErase?.(erase);
+    const canvas = el?.querySelector("canvas");
+    if (canvas) canvas.style.cursor = erase ? "crosshair" : "";
+  }, [erase]);
 
   return <div ref={host} className="absolute inset-0" />;
 }

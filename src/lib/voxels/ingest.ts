@@ -1,3 +1,4 @@
+import { finalizeViews } from "./align";
 import { crop, rasterFromPixels, splitSheet, type Island } from "./raster";
 import type { ModelSource, Raster, ViewName } from "./types";
 
@@ -17,6 +18,9 @@ const VIEW_ALIASES: Record<string, ViewName> = {
   sider: "sideRight",
   "side-r": "sideRight",
   right: "sideRight",
+  height: "height",
+  heightmap: "height",
+  depth: "height",
 };
 
 export type LoadedFile = { file: File; path: string };
@@ -51,6 +55,27 @@ function sliceNumber(stemName: string): number | null {
 
 export async function modelsFromFiles(entries: LoadedFile[]): Promise<ModelSource[]> {
   const images = entries.filter((e) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(e.path || e.file.name));
+  const meshes = entries.filter((e) => /\.(vox|glb|gltf)$/i.test(e.path || e.file.name));
+  const models: ModelSource[] = [];
+
+  for (const entry of meshes) {
+    const path = entry.path || entry.file.name;
+    const base = path.split("/").pop() ?? path;
+    const bytes = new Uint8Array(await entry.file.arrayBuffer());
+    if (/\.vox$/i.test(path)) {
+      const { modelFromVox } = await import("./vox");
+      models.push(modelFromVox(base, bytes));
+      continue;
+    }
+    if (/\.gltf$/i.test(path)) {
+      const text = new TextDecoder().decode(bytes);
+      if (/"uri"\s*:\s*"(?!data:)/.test(text)) {
+        throw new Error("Use a .glb. A .gltf that points at other files cannot be voxelized from one drop.");
+      }
+    }
+    const { modelFromGlb } = await import("./voxelize");
+    models.push(await modelFromGlb(base, bytes));
+  }
   const groups = new Map<string, LoadedFile[]>();
   for (const entry of images) {
     const path = entry.path || entry.file.name;
@@ -72,7 +97,7 @@ export async function modelsFromFiles(entries: LoadedFile[]): Promise<ModelSourc
     merged.set(key, cur);
   }
 
-  const models: ModelSource[] = [];
+  const modelsFromImages: ModelSource[] = [];
   for (const [dir, files] of merged) {
     const parts = dir.split("/").filter(Boolean);
     const name = parts[parts.length - 1] || "model";
@@ -80,9 +105,9 @@ export async function modelsFromFiles(entries: LoadedFile[]): Promise<ModelSourc
       files.map(async (f) => ({ path: f.path, raster: await fileToRaster(f.file) })),
     );
     const model = assemble(name, decoded);
-    if (model) models.push(model);
+    if (model) modelsFromImages.push(model);
   }
-  return models;
+  return [...models, ...modelsFromImages];
 }
 
 function assemble(name: string, files: { path: string; raster: Raster }[]): ModelSource | null {
@@ -108,7 +133,7 @@ function assemble(name: string, files: { path: string; raster: Raster }[]): Mode
     unnamed.push(file);
   }
 
-  if (slices.length >= 2 && Object.keys(views).length === 0 && unnamed.length === 0) {
+  if (slices.length >= 3 || (slices.length >= 2 && Object.keys(views).length === 0 && unnamed.length === 0)) {
     slices.sort((a, b) => a.i - b.i);
     return {
       id: crypto.randomUUID(),
@@ -117,7 +142,7 @@ function assemble(name: string, files: { path: string; raster: Raster }[]): Mode
       kind: "slices",
       slices: slices.map((s) => s.raster),
       topTurns: 0,
-      notes: ["Split layers, ordered from the bottom."],
+      notes: ["Split layers, ordered from the bottom. Layers win over flat views when both are in the folder."],
     };
   }
 
@@ -148,28 +173,18 @@ function assemble(name: string, files: { path: string; raster: Raster }[]): Mode
 
   if (!Object.keys(views).length) return null;
 
-  let topTurns: 0 | 1 | 2 | 3 = 0;
-  const frontW = views.front?.w ?? views.back?.w ?? 0;
-  const sideD = views.side?.w ?? views.sideRight?.w ?? 0;
-  if (views.top && frontW && sideD) {
-    const aspect = views.top.w / Math.max(1, views.top.h);
-    const target = frontW / Math.max(1, sideD);
-    const err0 = Math.abs(Math.log(aspect) - Math.log(target));
-    const err1 = Math.abs(Math.log(1 / Math.max(aspect, 0.001)) - Math.log(target));
-    if (err1 + 0.06 < err0) {
-      topTurns = 1;
-      notes.push("Turned the top 90° so the long side matches the side view.");
-    }
-  }
+  const aligned = finalizeViews(views);
+  if (!Object.keys(aligned.views).length) return null;
 
   return {
     id: crypto.randomUUID(),
     name: titleCase(name),
     folder: slugFolder(name),
     kind: "views",
-    views,
-    topTurns,
-    notes,
+    views: aligned.views,
+    topTurns: aligned.topTurns,
+    noseRight: aligned.noseRight,
+    notes: [...notes, ...aligned.notes],
   };
 }
 
@@ -231,14 +246,17 @@ export function modelFromSlots(
     };
   }
   if (!Object.keys(views).length) return null;
+  const aligned = finalizeViews(views);
+  if (!Object.keys(aligned.views).length) return null;
   return {
     id: crypto.randomUUID(),
     name: name.trim() || "Imported model",
     folder: slugFolder(name),
     kind: "views",
-    views,
-    topTurns: 0,
-    notes: [],
+    views: aligned.views,
+    topTurns: aligned.topTurns,
+    noseRight: aligned.noseRight,
+    notes: aligned.notes,
   };
 }
 

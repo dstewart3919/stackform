@@ -1,10 +1,11 @@
 Stackform view rules
 1. One folder per model: side.png, front.png, back.png, top.png.
-2. Same pixel scale on every view. Side, front, and back share a height and a ground line.
-3. Side: nose, barrel, or front points left.
-4. Front: looking at the nose. Image-left is the model's left.
-5. Back: as seen from behind, so image-left is the model's right.
-6. Top: looking down. Rear at the top of the image, nose at the bottom.
-7. Top width matches the front. Top length matches the side.
-8. No perspective, ground shadow, or caption inside the sprite.
-9. A gap stays empty. Only outer cubes are drawn unless a layer is split.
+2. One side is enough. The other side is a mirror.
+3. No bottom view. Leave the belly open or it fills solid.
+4. Same pixel scale and the same ground line. Do not stretch one view.
+5. Side: nose, barrel, or front points left.
+6. Front: looking at the nose. Image-left is the model's left.
+7. Back: as seen from behind, so image-left is the model's right.
+8. Top: looking down. Rear at the top of the image, nose at the bottom.
+9. Top width matches the front. Top length matches the side.
+10. A gap stays empty. Only outer cubes are drawn unless a layer is split.

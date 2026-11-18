@@ -7,7 +7,7 @@ export type Raster = {
   pix: (RGB | null)[];
 };
 
-export type ViewName = "front" | "back" | "side" | "sideRight" | "top";
+export type ViewName = "front" | "back" | "side" | "sideRight" | "top" | "height";
 
 export type ModelSource = {
   id: string;
@@ -19,6 +19,8 @@ export type ModelSource = {
   /** Bottom slice first. Each image is top-down: x across, y toward the rear. */
   slices?: Raster[];
   topTurns: 0 | 1 | 2 | 3;
+  /** Set when an import looks nose-right. The toggle still overrides it. */
+  noseRight?: boolean;
   notes: string[];
 };
 
@@ -30,6 +32,10 @@ export type Fit = {
   flipFrontX: boolean;
   flipBackX: boolean;
   stripOutline: boolean;
+  /** Cubes of shell to keep. 1 is the outer face. 2 keeps one cube behind it. */
+  skin: 1 | 2;
+  /** Open a thin rocker between detected wheels. */
+  carveBelly: boolean;
 };
 
 export const DEFAULT_FIT: Fit = {
@@ -39,6 +45,8 @@ export const DEFAULT_FIT: Fit = {
   flipFrontX: false,
   flipBackX: true,
   stripOutline: false,
+  skin: 1,
+  carveBelly: true,
 };
 
 /** Bits: 0 -X, 1 +X, 2 -Y, 3 +Y, 4 -Z (front), 5 +Z (rear). */
@@ -66,6 +74,8 @@ export type BuiltModel = {
   voxels: SurfaceVoxel[];
   /** Filled horizontal slices, bottom to top, for sprite-stack export. Width = X, height = Z. */
   slices: Raster[];
+  /** Side-sized. Sprite color where the hull kept it, red where a drawn pixel was clipped. */
+  kept?: Raster;
 };
 
 export type MeshArrays = {

@@ -1,8 +1,8 @@
 import { clsx } from "clsx";
 import { Box, Boxes, Download, FolderOpen, GalleryHorizontal, GalleryVertical, Plus, RotateCw, Trash2, X } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { buildModel } from "@/lib/voxels/build";
-import { canvasPng, downloadBytes, encodeJson, encodeVox, sliceSheetCanvas, slug, zipFiles } from "@/lib/voxels/encode";
+import { buildModel, bakeSlices, carveBuilt } from "@/lib/voxels/build";
+import { blankSheetCanvas, canvasPng, downloadBytes, encodeJson, encodeVox, sliceSheetCanvas, slug, zipFiles } from "@/lib/voxels/encode";
 import { fileToRaster, filesFromList, modelFromSlots, modelsFromFiles, readDataTransfer, type LoadedFile } from "@/lib/voxels/ingest";
 import { rasterToCanvas } from "@/lib/voxels/raster";
 import { VIEW_RULES } from "@/lib/voxels/rules";
@@ -12,8 +12,8 @@ import type { Snap, StageMode } from "@/components/viewport";
 
 const MODES: { id: StageMode; label: string; icon: React.ReactNode }[] = [
   { id: "solid", label: "Solid", icon: <Box className="size-4" /> },
-  { id: "vertical", label: "Vertical", icon: <GalleryVertical className="size-4" /> },
   { id: "horizontal", label: "Horizontal", icon: <GalleryHorizontal className="size-4" /> },
+  { id: "vertical", label: "Vertical", icon: <GalleryVertical className="size-4" /> },
   { id: "cubes", label: "Cubes", icon: <Boxes className="size-4" /> },
 ];
 
@@ -31,6 +31,8 @@ type StageProps = {
   mode: StageMode;
   snap: Snap;
   resetKey: string;
+  erase: boolean;
+  onErase: (x: number, y: number, z: number) => void;
 };
 
 export function StackApp() {
@@ -38,6 +40,10 @@ export function StackApp() {
   const [activeId, setActiveId] = useState("sample-fofr");
   const [shell, setShell] = useState(true);
   const [strip, setStrip] = useState(false);
+  const [carveBelly, setCarveBelly] = useState(true);
+  const [thick, setThick] = useState(false);
+  const [erasing, setErasing] = useState(false);
+  const [carves, setCarves] = useState<Record<string, string[]>>({});
   const [align, setAlign] = useState<Record<string, Align>>({});
   const [mode, setMode] = useState<StageMode>("solid");
   const [libraryOpen, setLibraryOpen] = useState(false);
@@ -62,24 +68,29 @@ export function StackApp() {
   }, []);
 
   const active = models.find((model) => model.id === activeId) ?? models[0] ?? null;
-  const built = useMemo(() => {
-    if (!active) return null;
-    const tweak = align[active.id];
-    return buildModel(active, {
+  const fitFor = (model: ModelSource): Fit => {
+    const tweak = align[model.id];
+    return {
       shell,
       stripOutline: strip,
-      noseRight: tweak?.noseRight ?? false,
-      topTurns: tweak?.topTurns ?? active.topTurns,
+      noseRight: tweak?.noseRight ?? model.noseRight ?? false,
+      topTurns: tweak?.topTurns ?? model.topTurns,
       flipFrontX: tweak?.flipFrontX ?? false,
       flipBackX: tweak?.flipBackX ?? true,
-    });
-  }, [active, align, shell, strip]);
+      skin: thick ? 2 : 1,
+      carveBelly,
+    };
+  };
+  const built = useMemo(() => {
+    if (!active) return null;
+    return carveBuilt(buildModel(active, fitFor(active)), carves[active.id] ?? []);
+  }, [active, align, shell, strip, thick, carveBelly, carves]);
 
   const patchAlign = (partial: Partial<Align>) => {
     if (!active) return;
     setAlign((prev) => {
       const current: Align = prev[active.id] ?? {
-        noseRight: false,
+        noseRight: active.noseRight ?? false,
         topTurns: active.topTurns,
         flipFrontX: false,
         flipBackX: true,
@@ -89,8 +100,19 @@ export function StackApp() {
   };
 
   const turn = align[active?.id ?? ""]?.topTurns ?? active?.topTurns ?? 0;
-  const noseRight = align[active?.id ?? ""]?.noseRight ?? false;
+  const noseRight = align[active?.id ?? ""]?.noseRight ?? active?.noseRight ?? false;
   const flipBackX = align[active?.id ?? ""]?.flipBackX ?? true;
+  const erased = carves[active?.id ?? ""]?.length ?? 0;
+
+  function eraseAt(x: number, y: number, z: number) {
+    if (!active) return;
+    const key = `${x},${y},${z}`;
+    setCarves((prev) => {
+      const list = prev[active.id] ?? [];
+      if (list.includes(key)) return prev;
+      return { ...prev, [active.id]: [...list, key] };
+    });
+  }
 
   async function take(entries: LoadedFile[]) {
     setBusy("Reading views");
@@ -98,7 +120,7 @@ export function StackApp() {
     try {
       const next = await modelsFromFiles(entries);
       if (!next.length) {
-        setError("No views found. Name files front, side, top, and back — or number slice layers.");
+        setError("No views found. Name files front, side, top, and back — or drop a .vox or .glb.");
         return;
       }
       setModels((prev) => [...next, ...prev]);
@@ -119,16 +141,7 @@ export function StackApp() {
       const { encodeGlb } = await import("@/lib/voxels/glb");
       const targets =
         which === "all"
-          ? models.map((model) =>
-              buildModel(model, {
-                shell,
-                stripOutline: strip,
-                noseRight: align[model.id]?.noseRight ?? false,
-                topTurns: align[model.id]?.topTurns ?? model.topTurns,
-                flipFrontX: align[model.id]?.flipFrontX ?? false,
-                flipBackX: align[model.id]?.flipBackX ?? true,
-              }),
-            )
+          ? models.map((model) => carveBuilt(buildModel(model, fitFor(model)), carves[model.id] ?? []))
           : [built];
       if (which === "one" && kind === "glb") {
         downloadBytes(await encodeGlb(built), `${slug(built.name)}.glb`, "model/gltf-binary");
@@ -204,7 +217,14 @@ export function StackApp() {
       <div className="flex min-h-0 flex-1 flex-col lg:flex-row">
         <section className="stage-pane relative bg-bg">
           {Stage && built ? (
-            <Stage built={built} mode={mode} snap={snap} resetKey={`${active?.id ?? ""}-${snapTick}`} />
+            <Stage
+              built={built}
+              mode={mode}
+              snap={snap}
+              resetKey={`${active?.id ?? ""}-${snapTick}`}
+              erase={erasing && mode === "solid"}
+              onErase={eraseAt}
+            />
           ) : (
             <div className="absolute inset-0 grid place-items-center text-sm text-muted">Stacking cubes…</div>
           )}
@@ -214,7 +234,9 @@ export function StackApp() {
               <p className="font-mono text-xs text-muted">
                 {built ? `${built.surface.toLocaleString()} outer` : "—"}
                 {built && shell ? ` · ${built.skipped.toLocaleString()} interior skipped` : ""}
+                {erased ? ` · ${erased} erased` : ""}
               </p>
+              {erasing ? <p className="text-xs text-clay">Click a cube to remove it.</p> : null}
             </div>
           </div>
           <div className="pointer-events-none absolute inset-x-0 bottom-0 flex flex-col gap-2 p-3">
@@ -233,6 +255,30 @@ export function StackApp() {
                   {item.label}
                 </button>
               ))}
+              <button
+                type="button"
+                onClick={() => {
+                  setMode("solid");
+                  setErasing((value) => !value);
+                }}
+                className={clsx(
+                  "inline-flex min-h-11 shrink-0 items-center gap-1 rounded-full px-3 text-sm",
+                  erasing ? "bg-clay text-fg" : "bg-surface text-fg",
+                )}
+              >
+                Erase
+              </button>
+              <button
+                type="button"
+                disabled={!erased}
+                onClick={() => {
+                  if (!active) return;
+                  setCarves((prev) => ({ ...prev, [active.id]: (prev[active.id] ?? []).slice(0, -1) }));
+                }}
+                className="inline-flex min-h-11 shrink-0 items-center rounded-full bg-surface px-3 text-sm disabled:opacity-40"
+              >
+                Undo
+              </button>
             </div>
             <div className="pointer-events-auto flex gap-2 overflow-x-auto">
               {(
@@ -330,6 +376,8 @@ export function StackApp() {
               {VIEWS.map((view) => (
                 <Thumb key={view.id} label={view.label} raster={active.views?.[view.id]} />
               ))}
+              {active.views?.height ? <Thumb label="Height" raster={active.views.height} /> : null}
+              {built?.kept ? <Thumb label="Kept" raster={built.kept} /> : null}
             </div>
           ) : null}
           {active?.kind === "slices" && active.slices ? (
@@ -356,6 +404,12 @@ export function StackApp() {
               </Toggle>
               <Toggle on={strip} onClick={() => setStrip((value) => !value)}>
                 Strip dark outlines
+              </Toggle>
+              <Toggle on={carveBelly} onClick={() => setCarveBelly((value) => !value)}>
+                Open the belly
+              </Toggle>
+              <Toggle on={thick} onClick={() => setThick((value) => !value)}>
+                Two-cube skin
               </Toggle>
             </div>
           ) : (
@@ -393,16 +447,38 @@ export function StackApp() {
             <Action disabled={!built || !!busy} onClick={() => void pack("all", "zip")}>
               <Download className="size-4" /> All models
             </Action>
+            <Action
+              disabled={!built || !!busy || !active}
+              onClick={() => {
+                if (!built || !active) return;
+                const next = bakeSlices(built, active.folder);
+                setModels((prev) => [next, ...prev]);
+                setActiveId(next.id);
+                setErasing(false);
+              }}
+            >
+              Bake slices
+            </Action>
+            <Action
+              disabled={!!busy}
+              onClick={() => {
+                void canvasPng(blankSheetCanvas()).then((bytes) => downloadBytes(bytes, "stackform-sheet.png", "image/png"));
+              }}
+            >
+              Blank sheet
+            </Action>
           </div>
 
           <details className="rounded-lg bg-surface px-3 py-2 text-sm">
             <summary className="min-h-11 cursor-pointer list-none py-2 font-medium">Folder layout and manual add</summary>
             <pre className="mt-2 overflow-x-auto font-mono text-xs leading-relaxed text-muted">{`models/
   ridge-jet/
-    side.png    nose left
-    front.png   model-left on the left
-    back.png    as seen from behind
-    top.png     rear at the top`}</pre>
+    side.png      nose left
+    front.png     model-left on the left
+    back.png      as seen from behind
+    top.png       rear at the top
+    height.png    white tall, black empty
+  or drop a .glb / .vox`}</pre>
             <ul className="mt-2 space-y-1 text-xs text-muted">
               {VIEW_RULES.map((rule) => (
                 <li key={rule}>{rule}</li>
@@ -425,8 +501,8 @@ export function StackApp() {
                 />
               </ClientOnly>
             </label>
-            <div className="mt-3 grid grid-cols-4 gap-2">
-              {VIEWS.map((view) => (
+            <div className="mt-3 grid grid-cols-5 gap-2">
+              {[...VIEWS, { id: "height" as const, label: "Height" }].map((view) => (
                 <SlotButton
                   key={view.id}
                   label={view.label}
@@ -542,6 +618,7 @@ function ModelLibrary({
         </div>
         <div className="mt-4 flex flex-wrap items-center gap-3">
           <FolderButton onFiles={onFiles} />
+          <MeshButton onFiles={onFiles} />
           <p className="max-w-xl text-xs text-muted">{VIEW_RULES[0]}</p>
         </div>
       </div>
@@ -598,6 +675,30 @@ function ClientOnly({ children, fallback }: { children: React.ReactNode; fallbac
   return on ? children : fallback;
 }
 
+function MeshButton({ onFiles }: { onFiles: (files: LoadedFile[]) => void }) {
+  return (
+    <ClientOnly
+      fallback={
+        <span className="inline-flex min-h-11 items-center rounded-lg bg-surface px-3 text-sm">glTF / VOX</span>
+      }
+    >
+      <label className="inline-flex min-h-11 cursor-pointer items-center rounded-lg bg-surface px-3 text-sm">
+        glTF / VOX
+        <input
+          className="sr-only"
+          type="file"
+          accept=".vox,.glb,.gltf,model/gltf-binary"
+          onChange={(event) => {
+            const list = event.target.files;
+            if (list?.length) onFiles(filesFromList(list));
+            event.target.value = "";
+          }}
+        />
+      </label>
+    </ClientOnly>
+  );
+}
+
 function FolderButton({ onFiles }: { onFiles: (files: LoadedFile[]) => void }) {
   return (
     <ClientOnly
@@ -617,7 +718,7 @@ function FolderButton({ onFiles }: { onFiles: (files: LoadedFile[]) => void }) {
           className="sr-only"
           type="file"
           multiple
-          accept="image/png,image/jpeg,image/webp,image/gif"
+          accept="image/png,image/jpeg,image/webp,image/gif,.vox,.glb,.gltf,model/gltf-binary"
           ref={(node) => {
             node?.setAttribute("webkitdirectory", "");
             node?.setAttribute("directory", "");
