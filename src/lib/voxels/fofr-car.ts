@@ -1,3 +1,4 @@
+import { undersideFromTop } from "./orth";
 import type { ModelSource, Raster, RGB } from "./types";
 
 const PAL: RGB[] = [
@@ -68,12 +69,12 @@ const SIDE = [
 ];
 
 const FRONT = [
-  "...ZGGFXRGGRGGGGGGGGGGGGGGGRGRRRXXROGW...",
-  "...WTETFTTFRWWWWWWWWWWWWWWWWSRFTTYTETO...",
-  "...WTEYSOOOGTTTTaaaaaaaMMMMMTROOOSQETO...",
-  "...WEQEaWaaaaaaXYYYYYXXaaaaaaaaaWaEYEO...",
-  "...WEQMGaaYYYYGGGGGGGYYYYYYYYYYXaOMYaO...",
-  "....WWGOTYYYYGGGGGGGYYYYYYYYYYYYTOOWW....",
+  ".........................................",
+  ".........................................",
+  "............TTTTaaaaaaaMMMMMT............",
+  ".........aaaaaaXYYYYYXXaaaaaaaaa.........",
+  "........aaYYYYGGGGGGGYYYYYYYYYYXa........",
+  "........TYYYYGGGGGGGYYYYYYYYYYYYT........",
   ".....WOaXYYYYGGGGGGYYYYYYYYYYYYYXaOG.....",
   "..WSSGGaYYYGGGGGGGYYYYYYYYYYYYYYYXOFSOS..",
   ".OEEMGaXYYGGGGGGGYYYYYYYYYYYYYYYYXaGMEXG.",
@@ -252,18 +253,23 @@ function decode(rows: string[]): Raster {
 }
 
 export function fofrCar(): ModelSource {
+  const side = decode(SIDE);
+  const front = decode(FRONT);
+  const back = decode(BACK);
+  const top = decode(TOP);
   return {
     id: "sample-fofr",
     name: "FOFR coupe",
     folder: "fofr-coupe",
     kind: "views",
     topTurns: 0,
-    notes: ["Cut from the reference sheet. Nose points left, spoiler is the top of the top view."],
+    notes: ["Cut from the reference sheet. Nose points left. The bottom keeps the top footprint and paints the underside from the side."],
     views: {
-      side: decode(SIDE),
-      front: decode(FRONT),
-      back: decode(BACK),
-      top: decode(TOP),
+      side,
+      front,
+      back,
+      top,
+      bottom: undersideFromTop(side, top),
     },
   };
 }

@@ -1,6 +1,7 @@
 import { finalizeViews } from "./align";
-import { crop, rasterFromPixels, splitSheet, type Island } from "./raster";
-import type { ModelSource, Raster, ViewName } from "./types";
+import { viewsFromFront } from "./orth";
+import { crop, equalFrames, rasterFromPixels, splitSheet, type Island } from "./raster";
+import type { FrameSource, ModelSource, Raster, ViewName } from "./types";
 
 const VIEW_ALIASES: Record<string, ViewName> = {
   front: "front",
@@ -21,6 +22,14 @@ const VIEW_ALIASES: Record<string, ViewName> = {
   height: "height",
   heightmap: "height",
   depth: "height",
+  "front-height": "heightFront",
+  "height-front": "heightFront",
+  frontheight: "heightFront",
+  "back-height": "heightBack",
+  "height-back": "heightBack",
+  backheight: "heightBack",
+  bottom: "bottom",
+  underside: "bottom",
 };
 
 export type LoadedFile = { file: File; path: string };
@@ -98,16 +107,125 @@ export async function modelsFromFiles(entries: LoadedFile[]): Promise<ModelSourc
   }
 
   const modelsFromImages: ModelSource[] = [];
+  const pendingFrames = new Map<string, Map<number, { path: string; raster: Raster }[]>>();
+  const pendingLoose = new Map<string, { path: string; raster: Raster }[]>();
+  const pushFrame = (parent: string, index: number, files: { path: string; raster: Raster }[]) => {
+    let buckets = pendingFrames.get(parent);
+    if (!buckets) {
+      buckets = new Map();
+      pendingFrames.set(parent, buckets);
+    }
+    const list = buckets.get(index) ?? [];
+    list.push(...files);
+    buckets.set(index, list);
+  };
+
   for (const [dir, files] of merged) {
+    const decoded = await Promise.all(files.map(async (file) => ({ path: file.path, raster: await fileToRaster(file.file) })));
+    const frameDir = frameDirIndex(dir);
+    const stemmed = splitStemFrames(decoded);
+    if (frameDir) {
+      const one = stemmed?.size === 1 ? [...stemmed.values()][0] : undefined;
+      pushFrame(frameDir.parent, frameDir.index, one ?? decoded);
+      continue;
+    }
+    if (stemmed && stemmed.size >= 2) {
+      for (const [index, list] of stemmed) pushFrame(dir || "model", index, list);
+      continue;
+    }
+    pendingLoose.set(dir || "model", stemmed?.size === 1 ? ([...stemmed.values()][0] ?? decoded) : decoded);
+  }
+
+  const consumed = new Set<string>();
+  for (const [parent, buckets] of pendingFrames) {
+    consumed.add(parent);
+    const loose = pendingLoose.get(parent) ?? [];
+    if (loose.length) {
+      if (!buckets.has(0)) buckets.set(0, []);
+      for (const list of buckets.values()) {
+        const stems = new Set(list.map((file) => stemOf(file.path)));
+        for (const file of loose) {
+          if (!stems.has(stemOf(file.path))) list.push(file);
+        }
+      }
+    }
+    const model = modelFromFrames(parent, buckets);
+    if (model) modelsFromImages.push(model);
+  }
+  for (const [dir, decoded] of pendingLoose) {
+    if (consumed.has(dir)) continue;
     const parts = dir.split("/").filter(Boolean);
     const name = parts[parts.length - 1] || "model";
-    const decoded = await Promise.all(
-      files.map(async (f) => ({ path: f.path, raster: await fileToRaster(f.file) })),
-    );
     const model = assemble(name, decoded);
     if (model) modelsFromImages.push(model);
   }
   return [...models, ...modelsFromImages];
+}
+
+function frameDirIndex(dir: string): { parent: string; index: number } | null {
+  const parts = dir.split("/").filter(Boolean);
+  const last = (parts[parts.length - 1] ?? "").toLowerCase();
+  const match = /^(?:frame|anim)[-_]?(\d+)$/.exec(last);
+  if (!match?.[1]) return null;
+  return { parent: parts.slice(0, -1).join("/") || "model", index: Number(match[1]) };
+}
+
+function splitStemFrames(files: { path: string; raster: Raster }[]): Map<number, { path: string; raster: Raster }[]> | null {
+  const buckets = new Map<number, { path: string; raster: Raster }[]>();
+  const shared: { path: string; raster: Raster }[] = [];
+  let tagged = 0;
+  for (const file of files) {
+    const stem = stemOf(file.path);
+    const match = /^(.*)-(\d+)$/.exec(stem);
+    const alias = match ? VIEW_ALIASES[match[1] ?? ""] : undefined;
+    if (alias && match?.[2]) {
+      tagged++;
+      const list = buckets.get(Number(match[2])) ?? [];
+      list.push({ path: file.path.replace(/[^/]+$/, `${match[1]}.png`), raster: file.raster });
+      buckets.set(Number(match[2]), list);
+    } else {
+      shared.push(file);
+    }
+  }
+  if (!tagged) return null;
+  for (const list of buckets.values()) list.push(...shared);
+  return buckets;
+}
+
+function modelFromFrames(dir: string, buckets: Map<number, { path: string; raster: Raster }[]>): ModelSource | null {
+  const parts = dir.split("/").filter(Boolean);
+  const name = parts[parts.length - 1] || "model";
+  const frames: FrameSource[] = [];
+  let base: ModelSource | null = null;
+  for (const index of [...buckets.keys()].sort((a, b) => a - b)) {
+    const files = buckets.get(index);
+    if (!files?.length) continue;
+    const model = assemble(name, files);
+    if (!model) continue;
+    if (!base) base = model;
+    frames.push({
+      kind: model.kind,
+      views: model.views,
+      slices: model.slices,
+      topTurns: model.topTurns,
+      noseRight: model.noseRight,
+    });
+  }
+  if (!base || !frames[0]) return null;
+  const first = frames[0];
+  if (frames.length < 2) {
+    return { ...base, kind: first.kind, views: first.views, slices: first.slices, topTurns: first.topTurns ?? base.topTurns, noseRight: first.noseRight };
+  }
+  return {
+    ...base,
+    kind: first.kind,
+    views: first.views,
+    slices: first.slices,
+    topTurns: first.topTurns ?? base.topTurns,
+    noseRight: first.noseRight,
+    frames,
+    notes: [...base.notes, `${frames.length} frames. The editor shows the first. The engine pack writes one stack each.`],
+  };
 }
 
 function assemble(name: string, files: { path: string; raster: Raster }[]): ModelSource | null {
@@ -147,14 +265,19 @@ function assemble(name: string, files: { path: string; raster: Raster }[]): Mode
   }
 
   if (unnamed.length === 1 && Object.keys(views).length === 0) {
-    const islands = splitSheet(unnamed[0]!.raster).filter((island) => island.raster.w > 1 && island.raster.h > 1);
-    if (islands.length >= 2) {
-      const found = classifyIslands(islands);
-      Object.assign(views, found.views);
-      notes.push(...found.notes);
+    const frames = equalFrames(unnamed[0]!.raster);
+    if (frames) {
+      assignFrames(views, frames, notes);
     } else {
-      views.side = crop(unnamed[0]!.raster);
-      notes.push("One sprite — used as the side and extruded.");
+      const islands = splitSheet(unnamed[0]!.raster).filter((island) => island.raster.w > 1 && island.raster.h > 1);
+      if (islands.length >= 2) {
+        const found = classifyIslands(islands);
+        Object.assign(views, found.views);
+        notes.push(...found.notes);
+      } else {
+        views.side = crop(unnamed[0]!.raster);
+        notes.push("One sprite — used as the side and extruded. Repeat it on four sides for a pillar or potion.");
+      }
     }
   } else if (unnamed.length > 1 && Object.keys(views).length === 0) {
     const sheet = unnamed.find((file) => splitSheet(file.raster).length >= 2);
@@ -173,7 +296,40 @@ function assemble(name: string, files: { path: string; raster: Raster }[]): Mode
 
   if (!Object.keys(views).length) return null;
 
+  let fromFront = false;
+  if (
+    views.front &&
+    !views.side &&
+    !views.sideRight &&
+    !views.back &&
+    !views.top &&
+    !views.bottom &&
+    !views.height &&
+    !views.heightFront &&
+    !views.heightBack
+  ) {
+    const built = viewsFromFront(views.front);
+    views.front = built.front;
+    views.back = built.back;
+    views.side = built.side;
+    views.top = built.top;
+    views.bottom = built.bottom;
+    fromFront = true;
+    notes.push("Front-facing sprite. Side, back, top, and a dark underside were built from it.");
+  }
+
   const aligned = finalizeViews(views);
+  if (fromFront) {
+    for (const name of ["front", "back", "side", "top", "bottom"] as const) {
+      if (!aligned.views[name] && views[name]) aligned.views[name] = views[name];
+    }
+    const kept = aligned.notes.filter(
+      (note) => !note.startsWith("A view looks three-quarter") && !note.startsWith("Turned the top"),
+    );
+    aligned.notes.splice(0, aligned.notes.length, ...kept);
+    aligned.topTurns = 0;
+    aligned.noseRight = false;
+  }
   if (!Object.keys(aligned.views).length) return null;
 
   return {
@@ -186,6 +342,31 @@ function assemble(name: string, files: { path: string; raster: Raster }[]): Mode
     noseRight: aligned.noseRight,
     notes: [...notes, ...aligned.notes],
   };
+}
+
+function assignFrames(views: Partial<Record<ViewName, Raster>>, frames: Raster[], notes: string[]) {
+  const cut = frames.map((frame) => crop(frame));
+  if (frames.length === 2) {
+    views.front = cut[0];
+    views.back = cut[1];
+    notes.push("Dual sheet, left to right: front, back. Depth follows the front until you move depth scale.");
+    return;
+  }
+  if (frames.length === 4) {
+    views.side = cut[0];
+    views.front = cut[1];
+    views.sideRight = cut[2];
+    views.back = cut[3];
+    notes.push("Quad sheet, left to right: left, front, right, back. Keep the same feature on the same row in every frame.");
+    return;
+  }
+  views.side = cut[0];
+  views.front = cut[1];
+  views.sideRight = cut[2];
+  views.back = cut[3];
+  views.top = cut[4];
+  views.bottom = cut[5];
+  notes.push("Six-sided sheet, left to right: left, front, right, back, top, bottom.");
 }
 
 function classifyIslands(islands: Island[]) {

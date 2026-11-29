@@ -1,4 +1,4 @@
-import type { RGB, Raster } from "./types";
+import type { Raster, RGB, ViewName } from "./types";
 
 export function empty(w: number, h: number): Raster {
   return { w: Math.max(1, w), h: Math.max(1, h), pix: new Array(Math.max(1, w) * Math.max(1, h)).fill(null) };
@@ -7,11 +7,6 @@ export function empty(w: number, h: number): Raster {
 export function at(r: Raster, x: number, y: number): RGB | null {
   if (x < 0 || y < 0 || x >= r.w || y >= r.h) return null;
   return r.pix[y * r.w + x] ?? null;
-}
-
-export function setPix(r: Raster, x: number, y: number, c: RGB | null) {
-  if (x < 0 || y < 0 || x >= r.w || y >= r.h) return;
-  r.pix[y * r.w + x] = c;
 }
 
 export function crop(r: Raster): Raster {
@@ -131,6 +126,30 @@ export function placePlan(r: Raster, w: number, h: number): { raster: Raster; pa
   return { raster: padTo(scaled, w, h, "center", "bottom"), padded: true };
 }
 
+/** Equal square frames in a horizontal strip: 2, 4, or 6. Null when it is just a wide sprite. */
+export function equalFrames(sheet: Raster): Raster[] | null {
+  const h = sheet.h;
+  const w = sheet.w;
+  if (h < 4 || w < h * 2 || w % h !== 0) return null;
+  const n = w / h;
+  if (n !== 2 && n !== 4 && n !== 6) return null;
+  const frames: Raster[] = [];
+  let filled = 0;
+  for (let i = 0; i < n; i++) {
+    const frame = empty(h, h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < h; x++) {
+        const pix = sheet.pix[y * w + (i * h + x)] ?? null;
+        frame.pix[y * h + x] = pix;
+        if (pix) filled++;
+      }
+    }
+    frames.push(frame);
+  }
+  if (filled < h) return null;
+  return frames;
+}
+
 function dist(a: RGB, b: RGB) {
   return Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]) + Math.abs(a[2] - b[2]);
 }
@@ -178,7 +197,7 @@ export function rasterFromPixels(data: Uint8ClampedArray, w: number, h: number):
     for (let x = 0; x < w; x++) {
       const i = (y * w + x) * 4;
       const a = data[i + 3] ?? 0;
-      if (a < 128) continue;
+      if (a < 200) continue;
       const rgb: RGB = [data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0];
       if (bg && dist(rgb, bg) < 28) continue;
       if (!bg && bestKey === "a") {
@@ -193,7 +212,7 @@ export function rasterFromPixels(data: Uint8ClampedArray, w: number, h: number):
       for (let x = 0; x < w; x++) {
         const i = (y * w + x) * 4;
         const a = data[i + 3] ?? 0;
-        if (a < 128) continue;
+        if (a < 200) continue;
         out.pix[y * w + x] = [data[i] ?? 0, data[i + 1] ?? 0, data[i + 2] ?? 0];
       }
     }
@@ -315,14 +334,6 @@ export function splitSheet(src: Raster): Island[] {
   return islands;
 }
 
-export function hex(c: RGB): number {
-  return (c[0] << 16) | (c[1] << 8) | c[2];
-}
-
-export function unhex(n: number): RGB {
-  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
-}
-
 export function rasterToCanvas(r: Raster, scale: number, canvas: HTMLCanvasElement) {
   const s = Math.max(1, scale);
   canvas.width = r.w * s;
@@ -349,4 +360,35 @@ export function rasterToCanvas(r: Raster, scale: number, canvas: HTMLCanvasEleme
   tmp.height = r.h;
   tmp.getContext("2d")?.putImageData(img, 0, 0);
   ctx.drawImage(tmp, 0, 0, canvas.width, canvas.height);
+}
+
+/** Side, front, back, and top drawn from a horizontal stack. Nose is the low end of each slice. */
+export function viewsFromSlices(slices: Raster[]): Partial<Record<ViewName, Raster>> {
+  const layers = slices.filter((layer) => layer.w > 0 && layer.h > 0);
+  if (!layers.length) return {};
+  const H = layers.length;
+  const W = Math.max(...layers.map((layer) => layer.w));
+  const D = Math.max(...layers.map((layer) => layer.h));
+  const side = empty(D, H);
+  const front = empty(W, H);
+  const back = empty(W, H);
+  const top = empty(W, D);
+  for (let y = 0; y < H; y++) {
+    const layer = layers[y] as Raster;
+    const iy = H - 1 - y;
+    for (let z = 0; z < D; z++) {
+      let sideColor: RGB | null = null;
+      for (let x = 0; x < W; x++) {
+        const color = z < layer.h && x < layer.w ? layer.pix[z * layer.w + x] : null;
+        if (!color) continue;
+        if (!sideColor) sideColor = color;
+        const above = top.pix[(D - 1 - z) * W + x];
+        if (!above) top.pix[(D - 1 - z) * W + x] = color;
+        if (!front.pix[iy * W + x]) front.pix[iy * W + x] = color;
+        back.pix[iy * W + (W - 1 - x)] = color;
+      }
+      if (sideColor) side.pix[iy * D + z] = sideColor;
+    }
+  }
+  return { side, front, back, top };
 }

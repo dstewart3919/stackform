@@ -1,3 +1,5 @@
+import { plantGrid, repairMask } from "./game";
+import { fitRelief, shapeVolume } from "./inflate";
 import { crop, fitHeight, flipX, padTo, placePlan, rotateTurns, scaleTo, stripOutline } from "./raster";
 import type { BuiltModel, Fit, ModelSource, RGB, Raster, SurfaceVoxel, ViewName } from "./types";
 import { DEFAULT_FIT } from "./types";
@@ -75,18 +77,25 @@ function buildFromSlices(name: string, slices: Raster[], fit: Fit): BuiltModel {
       }
     }
   }
-  const { voxels, surface } = surfaceFromOcc(occ, rgb, W, H, D, fit.shell, (x, y, z, face) => {
-    const i = index(x, y, z);
-    const c: RGB = [rgb[i * 3] ?? 0, rgb[i * 3 + 1] ?? 0, rgb[i * 3 + 2] ?? 0];
+  const planted = plantGrid(occ, rgb, W, H, D);
+  const occP = planted.occ;
+  const rgbP = planted.rgb;
+  const Hp = planted.h;
+  if (planted.dropped) suggestNote(warnings, "Empty slices under the model were dropped so it sits on the ground.");
+  const indexP = (x: number, y: number, z: number) => (y * D + z) * W + x;
+  const { voxels, surface } = surfaceFromOcc(occP, rgbP, W, Hp, D, fit.shell, (x, y, z, face) => {
+    const i = indexP(x, y, z);
+    const c: RGB = [rgbP[i * 3] ?? 0, rgbP[i * 3 + 1] ?? 0, rgbP[i * 3 + 2] ?? 0];
     if (face === "py") return c;
     return shadeRgb(c, face);
   });
   if (!solid) warnings.push("No opaque pixels in the slice layers.");
   else if (layers.length > 1) warnings.push("Split layers stay. Only cubes buried on all six sides are dropped.");
+  noteThinRuns(occP, W, Hp, D, indexP, warnings);
   return {
     name,
     w: W,
-    h: H,
+    h: Hp,
     d: D,
     kind: "slices",
     shell: fit.shell,
@@ -95,7 +104,7 @@ function buildFromSlices(name: string, slices: Raster[], fit: Fit): BuiltModel {
     skipped: fit.shell ? solid - surface : 0,
     warnings,
     voxels: fit.shell ? voxels : voxels,
-    slices: sliceSheets(occ, rgb, W, H, D),
+    slices: sliceSheets(occP, rgbP, W, Hp, D),
   };
 }
 
@@ -127,10 +136,29 @@ function buildFromViews(
   if (fit.noseRight && sideRight) sideRight = flipX(sideRight);
   if (fit.flipFrontX && front) front = flipX(front);
   if (fit.flipBackX && back) back = flipX(back);
+  if (fit.repeatSides) {
+    const src = front ?? side ?? back ?? sideRight;
+    if (src) {
+      front = src;
+      side = src;
+      sideRight = flipX(src);
+      back = flipX(src);
+      suggestNote(warnings, "Repeated the forward sprite on the left, front, right, and back.");
+    }
+  }
   const turns = (((fit.topTurns % 4) + 4) % 4) as 0 | 1 | 2 | 3;
   if (top && turns) top = rotateTurns(top, turns);
 
   const heightSources = [front, back, side, sideRight].filter((v): v is Raster => !!v);
+  if (heightSources.length > 1) {
+    const hs = heightSources.map((r) => r.h);
+    if (Math.max(...hs) - Math.min(...hs) > 1) {
+      suggestNote(
+        warnings,
+        "Views are not the same height. The shorter silhouette clips the taller one. A belt on row 20 of the front has to be on row 20 of the side.",
+      );
+    }
+  }
   if (!front && !back && !side && !sideRight && !top) {
     return blank(name, "views", fit.shell, ["Add a front, side, or top view."]);
   }
@@ -170,8 +198,19 @@ function buildFromViews(
     sideRight = sideRight.w > D ? scaleTo(sideRight, D, H) : padTo(sideRight, D, H, "center", "bottom");
   }
 
+  const depthScale = Math.min(3, Math.max(0.2, fit.depthScale || 1));
+  if (Math.abs(depthScale - 1) > 0.02) {
+    const nD = Math.max(1, Math.round(D * depthScale));
+    if (side) side = scaleTo(side, nD, H);
+    if (sideRight) sideRight = scaleTo(sideRight, nD, H);
+    D = nD;
+    suggestNote(warnings, `Depth scale ${depthScale.toFixed(2)} sets the thickness to ${D} voxels.`);
+  }
+
   let height: Raster | null = prep(viewsIn.height, fit);
   if (height && turns) height = rotateTurns(height, turns);
+  let bottom: Raster | null = prep(viewsIn.bottom, fit);
+  if (bottom && turns) bottom = rotateTurns(bottom, turns);
 
   if (top) {
     const placed = placePlan(top, W, D);
@@ -184,6 +223,11 @@ function buildFromViews(
     }
   } else {
     suggestNote(warnings, "No top view — the side and front are extruded through each other.");
+  }
+  if (bottom) {
+    const placed = placePlan(bottom, W, D);
+    bottom = placed.raster;
+    suggestNote(warnings, "Bottom view clips the footprint the top view cannot see.");
   }
   if (height) {
     const placed = placePlan(height, W, D);
@@ -202,11 +246,45 @@ function buildFromViews(
     if (side) side = scaleTo(side, nD, nH);
     if (sideRight) sideRight = scaleTo(sideRight, nD, nH);
     if (top) top = scaleTo(top, nW, nD);
+    if (bottom) bottom = scaleTo(bottom, nW, nD);
     if (height) height = scaleTo(height, nW, nD);
     W = nW;
     H = nH;
     D = nD;
     suggestNote(warnings, `Scaled to ${W}×${H}×${D} so the mesh stays light.`);
+  }
+
+  let frontSolid = front;
+  let backSolid = back;
+  let sideSolid = side;
+  let sideRightSolid = sideRight;
+  let topSolid = top;
+  let bottomSolid = bottom;
+  if (fit.repairMasks !== false) {
+    const apply = (raster: Raster | null) => {
+      if (!raster) return { color: null as Raster | null, solid: null as Raster | null };
+      const repaired = repairMask(raster);
+      return { color: repaired.color, solid: repaired.solid };
+    };
+    const nextFront = apply(front);
+    const nextBack = apply(back);
+    const nextSide = apply(side);
+    const nextRight = apply(sideRight);
+    const nextTop = apply(top);
+    const nextBottom = apply(bottom);
+    front = nextFront.color;
+    back = nextBack.color;
+    side = nextSide.color;
+    sideRight = nextRight.color;
+    top = nextTop.color;
+    bottom = nextBottom.color;
+    frontSolid = nextFront.solid;
+    backSolid = nextBack.solid;
+    sideSolid = nextSide.solid;
+    sideRightSolid = nextRight.solid;
+    topSolid = nextTop.solid;
+    bottomSolid = nextBottom.solid;
+    suggestNote(warnings, "Masks are closed by one pixel and specks under 3 pixels are dropped.");
   }
 
   const zy = side ?? sideRight;
@@ -231,26 +309,36 @@ function buildFromViews(
 
   for (let y = 0; y < H; y++) {
     const iy = H - 1 - y;
-    const frontRow = rowMask(front, iy);
-    const backRow = rowMask(back, iy);
+    const frontRow = rowMask(frontSolid, iy);
+    const backRow = rowMask(backSolid, iy);
+    const colorFront = rowMask(front, iy);
+    const colorBack = rowMask(back, iy);
     const frontSdf = frontRow ? sdf1(frontRow, W) : null;
     const backSdf = backRow ? sdf1(backRow, W) : null;
+    const zySolid = sideSolid ?? sideRightSolid;
     for (let z = 0; z < D; z++) {
       const sp = sample(zy, z, iy);
-      const rp = side && sideRight ? sample(sideRight, z, iy) : sp;
-      if (zy && !sp) continue;
-      if (side && sideRight && !rp) continue;
+      const spSolid = sample(zySolid, z, iy);
+      const rpSolid = sideSolid && sideRightSolid ? sample(sideRightSolid, z, iy) : spSolid;
+      if (zySolid && !spSolid) continue;
+      if (sideSolid && sideRightSolid && !rpSolid) continue;
       const t = D <= 1 ? 0 : z / (D - 1);
       for (let x = 0; x < W; x++) {
-        if (!crossSection(frontSdf, backSdf, x, t, !!front, !!back)) continue;
+        if (!crossSection(frontSdf, backSdf, x, t, !!frontSolid, !!backSolid)) continue;
+        const tpSolid = topSolid ? sample(topSolid, x, D - 1 - z) : ([1, 1, 1] as RGB);
+        if (topSolid && !tpSolid) continue;
+        const bpSolid = bottomSolid ? sample(bottomSolid, x, D - 1 - z) : tpSolid;
+        if (bottomSolid && !bpSolid) continue;
         const tp = xz ? sample(xz, x, D - 1 - z) : ([1, 1, 1] as RGB);
-        if (xz && !tp) continue;
         if (height && !heightAllows(height, x, z, y, H, D)) continue;
-        if (!front && !back && !zy) continue;
+        if (!frontSolid && !backSolid && !zySolid) continue;
         const i = index(x, y, z);
         occ[i] = 1;
+        const frontOnly = !!colorFront?.[x] && !colorBack?.[x];
+        const backOnly = !!colorBack?.[x] && !colorFront?.[x];
+        const endColor = backOnly ? sample(back, x, iy) : frontOnly ? sample(front, x, iy) : null;
         const fp = sample(front ?? back, x, iy);
-        const base = tp && xz ? tp : fp ? fp : sp;
+        const base = endColor ? endColor : tp && xz ? tp : fp ? fp : sp;
         if (base && !(base[0] === 1 && base[1] === 1 && base[2] === 1 && !xz)) {
           rgb[i * 3] = base[0];
           rgb[i * 3 + 1] = base[1];
@@ -268,6 +356,68 @@ function buildFromViews(
     }
   }
 
+  if (fit.repairMasks !== false) {
+    let punched = 0;
+    const isHole = (solidR: Raster | null, colorR: Raster | null, x: number, y: number) =>
+      !!solidR && !!colorR && !!sample(solidR, x, y) && !sample(colorR, x, y);
+    for (let y = 0; y < H; y++) {
+      const iy = H - 1 - y;
+      for (let z = 0; z < D; z++) {
+        for (let x = 0; x < W; x++) {
+          const i = index(x, y, z);
+          if (!occ[i]) continue;
+          let votes = 0;
+          if (isHole(sideSolid, side, z, iy)) votes++;
+          if (isHole(sideRightSolid, sideRight, z, iy)) votes++;
+          if (isHole(frontSolid, front, x, iy)) votes++;
+          if (isHole(backSolid, back, x, iy)) votes++;
+          if (isHole(topSolid, top, x, D - 1 - z)) votes++;
+          if (isHole(bottomSolid, bottom, x, D - 1 - z)) votes++;
+          if (votes >= 2) {
+            occ[i] = 0;
+            punched++;
+          }
+        }
+      }
+    }
+    if (punched) suggestNote(warnings, "A hole was cut only where two views agree. One view's speck does not punch through.");
+  }
+
+  for (const note of shapeVolume(occ, rgb, W, H, D, index, {
+    inflate: fit.inflate,
+    pillow: fit.pillow,
+    dome: fit.dome,
+    bodyBias: fit.bodyBias,
+    autoHeight: fit.autoHeight,
+    colorCarve: fit.colorCarve,
+    front,
+    back,
+    heightFront: fitRelief(viewsIn.heightFront ?? null, W, H),
+    heightBack: fitRelief(viewsIn.heightBack ?? null, W, H),
+    pushes: fit.columnPush,
+  })) {
+    suggestNote(warnings, note);
+  }
+
+  if (fit.roundness > 0) {
+    const rounded = roundSolidRows(
+      occ,
+      side ?? sideRight ?? solidSheet(D, H),
+      front ?? back ?? solidSheet(W, H),
+      W,
+      H,
+      D,
+      index,
+      fit.roundness,
+    );
+    if (rounded > 0) {
+      suggestNote(warnings, "Rounded solid rows toward an ellipse. A gap in the row was left square. Raise roundness for a rounder body.");
+    }
+  }
+  const biased = applyDepthBias(occ, W, H, D, index, fit.biasBot, fit.biasMid, fit.biasTop);
+  if (biased > 0) {
+    suggestNote(warnings, "Depth bias thinned the lighter third. The heaviest of top, middle, and bottom keeps the full thickness.");
+  }
   if (fit.carveBelly) {
     const opened = openBelly(occ, side ?? sideRight, W, H, D, index);
     if (opened > 0) {
@@ -283,24 +433,39 @@ function buildFromViews(
   }
   if (fit.shell && fit.skin > 1) peelToSkin(occ, W, H, D, fit.skin, index);
 
+  const planted = plantGrid(occ, rgb, W, H, D);
+  const occP = planted.occ;
+  const rgbP = planted.rgb;
+  if (planted.dropped) {
+    H = planted.h;
+    suggestNote(warnings, "Empty slices under the model were dropped so it sits on the ground.");
+  }
+  const indexP = (x: number, y: number, z: number) => (y * D + z) * W + x;
+
   let solid = 0;
-  for (let i = 0; i < occ.length; i++) if (occ[i]) solid++;
+  for (let i = 0; i < occP.length; i++) if (occP[i]) solid++;
 
   if (!solid) {
     warnings.push("These views don't intersect. Flip the nose, turn the top, or unmirror the back.");
   }
+  noteThinRuns(occP, W, H, D, indexP, warnings);
 
-  const { voxels, surface } = surfaceFromOcc(occ, rgb, W, H, D, fit.shell, (x, y, z, face) => {
+  const { voxels, surface } = surfaceFromOcc(occP, rgbP, W, H, D, fit.shell, (x, y, z, face) => {
     const iy = H - 1 - y;
-    if (face === "py") return sample(top, x, D - 1 - z) ?? rgbAt(rgb, index(x, y, z));
-    if (face === "ny") return darken(sample(top, x, D - 1 - z) ?? rgbAt(rgb, index(x, y, z)), 0.55);
-    if (face === "nz") return sample(front, x, iy) ?? sample(back, x, iy) ?? rgbAt(rgb, index(x, y, z));
-    if (face === "pz") return sample(back, x, iy) ?? sample(front, x, iy) ?? rgbAt(rgb, index(x, y, z));
-    if (face === "nx") return sample(side, z, iy) ?? sample(sideRight, z, iy) ?? rgbAt(rgb, index(x, y, z));
-    return sample(sideRight, z, iy) ?? sample(side, z, iy) ?? rgbAt(rgb, index(x, y, z));
+    const body = rgbAt(rgbP, indexP(x, y, z));
+    if (face === "py") return facing(top, null, x, D - 1 - z, fit.project) ?? body;
+    if (face === "ny") {
+      if (fit.bottomSolid) return hexRgb(fit.bottomColor);
+      if (!fit.bottomFromTop && bottom) return sample(bottom, x, D - 1 - z) ?? sample(top, x, D - 1 - z) ?? body;
+      return sample(top, x, D - 1 - z) ?? sample(bottom, x, D - 1 - z) ?? body;
+    }
+    if (face === "nz") return facing(front, back, x, iy, fit.project) ?? body;
+    if (face === "pz") return facing(back, front, x, iy, fit.project) ?? body;
+    if (face === "nx") return facing(side, sideRight, z, iy, fit.project) ?? body;
+    return facing(sideRight, side, z, iy, fit.project) ?? body;
   });
 
-  const kept = zy ? agreement(zy, occ, W, H, D, index) : undefined;
+  const kept = zy ? agreement(zy, occP, W, H, D, indexP) : undefined;
   if (kept && clippedRatio(kept) > 0.08) {
     suggestNote(warnings, "The side and the other views disagree. Red on Kept was drawn but not built.");
   }
@@ -317,9 +482,183 @@ function buildFromViews(
     skipped: fit.shell ? Math.max(0, solid - surface) : 0,
     warnings,
     voxels,
-    slices: sliceSheets(occ, rgb, W, H, D),
+    slices: sliceSheets(occP, rgbP, W, H, D),
     kept,
+    project: fit.project
+      ? { front, back, side, sideRight, top, bottom: undersideSheet(bottom, top, fit) }
+      : undefined,
   };
+}
+
+function solidSheet(w: number, h: number): Raster {
+  return { w, h, pix: new Array(Math.max(0, w * h)).fill([255, 255, 255] as RGB) };
+}
+
+function applyDepthBias(
+  occ: Uint8Array,
+  W: number,
+  H: number,
+  D: number,
+  index: (x: number, y: number, z: number) => number,
+  bot: number,
+  mid: number,
+  top: number,
+): number {
+  if (bot === 1 && mid === 1 && top === 1) return 0;
+  const peak = Math.max(bot, mid, top, 0.05);
+  let cut = 0;
+  for (let y = 0; y < H; y++) {
+    const t = H <= 1 ? 1 : y / (H - 1);
+    const keep = (t < 0.34 ? bot : t < 0.67 ? mid : top) / peak;
+    if (keep >= 0.98) continue;
+    for (let x = 0; x < W; x++) {
+      let a = -1;
+      let b = -1;
+      for (let z = 0; z < D; z++) {
+        if (!occ[index(x, y, z)]) continue;
+        if (a < 0) a = z;
+        b = z;
+      }
+      if (a < 0 || b < a) continue;
+      const center = (a + b) / 2;
+      const half = ((b - a + 1) * keep) / 2;
+      for (let z = a; z <= b; z++) {
+        if (z >= center - half && z <= center + half) continue;
+        const i = index(x, y, z);
+        if (!occ[i]) continue;
+        occ[i] = 0;
+        cut++;
+      }
+    }
+  }
+  return cut;
+}
+
+function solidSpan(mask: Uint8Array): { a: number; b: number } | null {
+  let a = -1;
+  let b = -1;
+  for (let i = 0; i < mask.length; i++) {
+    if (!mask[i]) continue;
+    if (a < 0) a = i;
+    b = i;
+  }
+  if (a < 0) return null;
+  for (let i = a; i <= b; i++) if (!mask[i]) return null;
+  return { a, b };
+}
+
+/** Lathe from danielwh2/sprite-stacking: a gapless row becomes the ellipse of its side and front spans. */
+function roundSolidRows(
+  occ: Uint8Array,
+  side: Raster | null,
+  front: Raster | null,
+  W: number,
+  H: number,
+  D: number,
+  index: (x: number, y: number, z: number) => number,
+  roundness = 1,
+): number {
+  if (!side || !front || roundness <= 0) return 0;
+  const limit = roundness >= 1 ? 1 : 1 + (1 - roundness) * 4;
+  let cut = 0;
+  for (let y = 0; y < H; y++) {
+    const iy = H - 1 - y;
+    if (iy < 0 || iy >= side.h || iy >= front.h) continue;
+    const along = new Uint8Array(D);
+    const across = new Uint8Array(W);
+    for (let z = 0; z < D && z < side.w; z++) along[z] = side.pix[iy * side.w + z] ? 1 : 0;
+    for (let x = 0; x < W && x < front.w; x++) across[x] = front.pix[iy * front.w + x] ? 1 : 0;
+    const ys = solidSpan(along);
+    const xs = solidSpan(across);
+    if (!ys || !xs) continue;
+    const ry = (ys.b - ys.a) / 2 + 0.5;
+    const rx = (xs.b - xs.a) / 2 + 0.5;
+    const cy = (ys.a + ys.b) / 2;
+    const cx = (xs.a + xs.b) / 2;
+    for (let z = 0; z < D; z++) {
+      for (let x = 0; x < W; x++) {
+        const i = index(x, y, z);
+        if (!occ[i]) continue;
+        const ey = (z - cy) / ry;
+        const ex = (x - cx) / rx;
+        if (ey * ey + ex * ex >= limit) {
+          occ[i] = 0;
+          cut++;
+        }
+      }
+    }
+  }
+  return cut;
+}
+
+/** A run of slices whose only separate part is thinner than 2×2. Slice renderers blink those. */
+function noteThinRuns(
+  occ: Uint8Array,
+  W: number,
+  H: number,
+  D: number,
+  index: (x: number, y: number, z: number) => number,
+  warnings: string[],
+) {
+  const thin: boolean[] = [];
+  const seen = new Uint8Array(W * D);
+  for (let y = 0; y < H; y++) {
+    seen.fill(0);
+    let found = false;
+    for (let z = 0; z < D && !found; z++) {
+      for (let x = 0; x < W && !found; x++) {
+        const start = z * W + x;
+        if (seen[start] || !occ[index(x, y, z)]) continue;
+        const stack = [start];
+        seen[start] = 1;
+        let solid = false;
+        for (let n = 0; n < stack.length; n++) {
+          const cur = stack[n] ?? 0;
+          const cx = cur % W;
+          const cz = (cur - cx) / W;
+          if (
+            cx + 1 < W &&
+            cz + 1 < D &&
+            occ[index(cx, y, cz)] &&
+            occ[index(cx + 1, y, cz)] &&
+            occ[index(cx, y, cz + 1)] &&
+            occ[index(cx + 1, y, cz + 1)]
+          ) {
+            solid = true;
+          }
+          const next = [
+            [cx + 1, cz],
+            [cx - 1, cz],
+            [cx, cz + 1],
+            [cx, cz - 1],
+          ];
+          for (const [nx, nz] of next) {
+            if (nx < 0 || nz < 0 || nx >= W || nz >= D) continue;
+            const ni = nz * W + nx;
+            if (seen[ni] || !occ[index(nx, y, nz)]) continue;
+            seen[ni] = 1;
+            stack.push(ni);
+          }
+        }
+        if (!solid) found = true;
+      }
+    }
+    thin.push(found);
+  }
+  let run = 0;
+  let longest = 0;
+  for (const flag of [...thin, false]) {
+    if (flag) {
+      run++;
+      longest = Math.max(longest, run);
+    } else run = 0;
+  }
+  if (longest >= 2) {
+    suggestNote(
+      warnings,
+      `A one-pixel part runs for ${longest} layers. Draw it at least 2 pixels wide. The solid view keeps it. A flat slice stack blinks it as it turns.`,
+    );
+  }
 }
 
 function trimLayers(layers: Raster[]): Raster[] {
@@ -368,7 +707,14 @@ function crossSection(
   hasBack: boolean,
 ): boolean {
   if (hasFront && hasBack && frontSdf && backSdf) {
-    return (1 - t) * (frontSdf[x] ?? -1) + t * (backSdf[x] ?? -1) > 0;
+    const frontDist = frontSdf[x] ?? -1;
+    const backDist = backSdf[x] ?? -1;
+    // A column in the back but not the front is the tail (spoiler, bumper).
+    // The side view already limits which lengths have this height, so keep the whole rear run.
+    if (backDist > 0 && frontDist <= 0) return t >= 0.5 || (1 - t) * frontDist + t * backDist > 0;
+    if (frontDist > 0 && backDist <= 0) return t <= 0.5 || (1 - t) * frontDist + t * backDist > 0;
+    if (frontDist > 0 && backDist > 0) return true;
+    return (1 - t) * frontDist + t * backDist > 0;
   }
   if (hasFront && frontSdf) return (frontSdf[x] ?? -1) > 0;
   if (hasBack && backSdf) return (backSdf[x] ?? -1) > 0;
@@ -781,6 +1127,57 @@ export function bakeSlices(built: BuiltModel, folder: string): ModelSource {
     topTurns: 0,
     notes: ["Baked slices. This is the hull you see, one layer per height. The flat views no longer drive it."],
   };
+}
+
+function hexRgb(color: number): RGB {
+  return [(color >> 16) & 255, (color >> 8) & 255, color & 255];
+}
+
+/** Footprint from the bottom sprite, or the top if there is no bottom. */
+function undersideSheet(bottom: Raster | null, top: Raster | null, fit: Fit): Raster | null {
+  const shape = bottom ?? top;
+  if (!shape) return null;
+  if (fit.bottomSolid) {
+    const color = hexRgb(fit.bottomColor);
+    return { w: shape.w, h: shape.h, pix: shape.pix.map((pixel) => (pixel ? color : null)) };
+  }
+  if (!fit.bottomFromTop && bottom) return bottom;
+  if (top && top.w === shape.w && top.h === shape.h) {
+    return { w: shape.w, h: shape.h, pix: shape.pix.map((pixel, i) => (pixel ? (top.pix[i] ?? pixel) : null)) };
+  }
+  return top ?? shape;
+}
+
+function nearestPixel(view: Raster | null, x: number, y: number): RGB | null {
+  const hit = sampleLoose(view, x, y);
+  if (hit) return hit;
+  if (!view) return null;
+  let best: RGB | null = null;
+  let bestD = 99;
+  for (let dy = -6; dy <= 6; dy++) {
+    for (let dx = -6; dx <= 6; dx++) {
+      const pixel = sampleLoose(view, x + dx, y + dy);
+      if (!pixel) continue;
+      const dist = dx * dx + dy * dy;
+      if (dist < bestD) {
+        bestD = dist;
+        best = pixel;
+      }
+    }
+  }
+  return best;
+}
+
+function sampleLoose(view: Raster | null, x: number, y: number): RGB | null {
+  if (!view || x < 0 || y < 0 || x >= view.w || y >= view.h) return null;
+  return view.pix[y * view.w + x] ?? null;
+}
+
+/** The sprite that faces this side. A missing pixel borrows the nearest one in that same sprite, not the roof. */
+function facing(view: Raster | null, other: Raster | null, x: number, y: number, project: boolean): RGB | null {
+  if (!project) return sampleLoose(view, x, y) ?? sampleLoose(other, x, y);
+  if (view) return nearestPixel(view, x, y);
+  return nearestPixel(other, x, y);
 }
 
 function rgbAt(rgb: Uint8Array, i: number): RGB {

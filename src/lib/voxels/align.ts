@@ -3,7 +3,7 @@ import type { Raster, ViewName } from "./types";
 
 type Cleaned = { raster: Raster; notes: string[]; rejected: boolean };
 
-const VIEWS: ViewName[] = ["front", "back", "side", "sideRight", "top", "height"];
+const VIEWS: ViewName[] = ["front", "back", "side", "sideRight", "top", "bottom", "height", "heightFront", "heightBack"];
 
 /** Import-only cleanup. Library models are already aligned and skip this. */
 export function finalizeViews(viewsIn: Partial<Record<ViewName, Raster>>): {
@@ -17,7 +17,12 @@ export function finalizeViews(viewsIn: Partial<Record<ViewName, Raster>>): {
   for (const name of VIEWS) {
     const src = viewsIn[name];
     if (!src) continue;
-    const cleaned = cleanSprite(src, name === "top" || name === "height" ? "plan" : "elevation");
+    if (name === "heightFront" || name === "heightBack") {
+      const next = crop(src);
+      if (next.pix.some(Boolean)) views[name] = next;
+      continue;
+    }
+    const cleaned = cleanSprite(src, name === "top" || name === "bottom" || name === "height" ? "plan" : "elevation");
     notes.push(...cleaned.notes);
     if (cleaned.rejected) continue;
     const next = crop(cleaned.raster);

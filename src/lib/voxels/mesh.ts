@@ -11,9 +11,22 @@ function lin(c: number) {
  * Exposed faces only. A cube with all six neighbors filled is never emitted.
  * A gap (split layer) leaves those faces open, so both sides of the split stay.
  */
-export function meshArrays(built: BuiltModel, exploded = false): MeshArrays {
+export function meshArrays(built: BuiltModel, exploded = false, opts?: { flat?: boolean; onlyGlow?: boolean; skipGlow?: boolean; swap?: { from: number; to: number } | null }): MeshArrays {
   const voxels = exploded ? built.voxels : built.voxels.filter((voxel) => voxel.mask !== 0);
-  const quads = voxels.reduce((n, voxel) => n + (exploded ? 6 : bitCount(voxel.mask)), 0);
+  const glow = glowColors(voxels, exploded);
+  const quads = voxels.reduce((n, voxel) => {
+    let add = 0;
+    for (let f = 0; f < 6; f++) {
+      if (!exploded && (voxel.mask & (1 << f)) === 0) continue;
+      const painted = voxel.face[f] ?? -1;
+      const hex = painted >= 0 ? painted : voxel.color;
+      const lit = glow.has(hex);
+      if (opts?.onlyGlow && !lit) continue;
+      if (opts?.skipGlow && lit) continue;
+      add++;
+    }
+    return n + add;
+  }, 0);
   const positions = new Float32Array(quads * 18);
   const normals = new Float32Array(quads * 18);
   const colors = new Float32Array(quads * 18);
@@ -58,10 +71,14 @@ export function meshArrays(built: BuiltModel, exploded = false): MeshArrays {
       if (!face) continue;
       if (!exploded && (voxel.mask & face.bit) === 0) continue;
       const painted = voxel.face[f] ?? -1;
-      const hex = painted >= 0 ? painted : voxel.color;
+      let hex = painted >= 0 ? painted : voxel.color;
+      const lit = glow.has(hex);
+      if (opts?.onlyGlow && !lit) continue;
+      if (opts?.skipGlow && lit) continue;
+      if (opts?.swap && nearHex(hex, opts.swap.from)) hex = opts.swap.to;
       const corners = face.q(voxel.x, voxel.y, voxel.z);
       const mapped = corners.map((corner) => place(corner[0] ?? 0, corner[1] ?? 0, corner[2] ?? 0, voxel.x, voxel.y, voxel.z));
-      const shade = face.shade ?? 1;
+      const shade = lit || opts?.flat ? 1 : (face.shade ?? 1);
       const [v0, v1, v2, v3] = mapped;
       push(v0 ?? [0, 0, 0], face.n as unknown as number[], shade, hex);
       push(v1 ?? [0, 0, 0], face.n as unknown as number[], shade, hex);
@@ -74,8 +91,43 @@ export function meshArrays(built: BuiltModel, exploded = false): MeshArrays {
   return { positions, normals, colors, faces: quads };
 }
 
-function bitCount(mask: number) {
-  let n = 0;
-  for (let b = mask; b; b >>= 1) n += b & 1;
-  return n;
+function nearHex(hex: number, target: number) {
+  return (
+    Math.abs(((hex >> 16) & 255) - ((target >> 16) & 255)) <= 1 &&
+    Math.abs(((hex >> 8) & 255) - ((target >> 8) & 255)) <= 1 &&
+    Math.abs((hex & 255) - (target & 255)) <= 1
+  );
+}
+
+export function emissiveHexes(voxels: { mask: number; face: number[]; color: number }[]): Set<number> {
+  return glowColors(voxels, false);
+}
+
+function glowColors(voxels: { mask: number; face: number[]; color: number }[], exploded: boolean) {
+  const counts = new Map<number, number>();
+  let surf = 0;
+  for (const voxel of voxels) {
+    for (let f = 0; f < 6; f++) {
+      if (!exploded && (voxel.mask & (1 << f)) === 0) continue;
+      const painted = voxel.face[f] ?? -1;
+      const hex = painted >= 0 ? painted : voxel.color;
+      surf++;
+      counts.set(hex, (counts.get(hex) ?? 0) + 1);
+    }
+  }
+  const glow = new Set<number>();
+  if (!surf) return glow;
+  for (const [hex, n] of counts) {
+    if (n / surf > 0.14) continue;
+    const r = (hex >> 16) & 255;
+    const g = (hex >> 8) & 255;
+    const b = hex & 255;
+    const luma = 0.299 * r + 0.587 * g + 0.114 * b;
+    const maxC = Math.max(r, g, b);
+    const minC = Math.min(r, g, b);
+    const sat = (maxC - minC) / Math.max(maxC, 1);
+    const bright = (luma >= 180 && (sat >= 0.3 || luma >= 232)) || (maxC >= 215 && sat >= 0.62 && luma >= 110);
+    if (bright) glow.add(hex);
+  }
+  return glow;
 }
