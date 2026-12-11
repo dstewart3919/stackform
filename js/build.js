@@ -504,6 +504,89 @@ export function voxAt(vox, i, j, k) {
 export const voxOrigin = (vox) => { const s = vox.size, bd = vox.baseDims || vox.dims; return [-bd[0] * s / 2, 0, -bd[2] * s / 2]; };
 
 /**
+ * Split a voxel model at a height into a base and a top part (a turret, a rotor). `at` is the split height as a
+ * share of the base grid's height. The top part is the biggest piece above the line (26-connected), plus any other
+ * piece above the line at least a fifth its size; smaller pieces above the line stay with the base. Both parts keep
+ * the full grid, so they mesh in place. The base's newly exposed deck (hidden under the top part in every view)
+ * takes the colour of the nearest visible deck on the same layer. Returns null when nothing is above the line.
+ * pivot: base-cell coordinates [x, y, z] of the centre of the top part's lowest layer, at its underside: where a
+ * turret ring or a rotor mast meets the base.
+ */
+export function splitVox(vox, at) {
+  const [nx, ny, nz] = vox.dims, N = nx * ny * nz, NP = nx * nz, occ = vox.occ;
+  const bd = vox.baseDims || vox.dims, o = vox.o || [0, 0, 0];
+  const cut = Math.max(1, Math.min(ny - 1, Math.round(at * bd[1]) - o[1]));
+  const lab = new Int32Array(N), sizes = [0], queue = new Int32Array(N);
+  for (let q0 = 0; q0 < N; q0++) {
+    if (!occ[q0] || lab[q0] || Math.floor(q0 / nx) % ny < cut) continue;
+    const L = sizes.length; let head = 0, tail = 0; queue[tail++] = q0; lab[q0] = L;
+    while (head < tail) {
+      const q = queue[head++], i = q % nx, j = Math.floor(q / nx) % ny, k = Math.floor(q / NP);
+      for (let dk = -1; dk <= 1; dk++) for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+        const a = i + di, b = j + dj, c = k + dk;
+        if (a < 0 || c < 0 || a >= nx || c >= nz || b < cut || b >= ny) continue;
+        const r = a + nx * (b + ny * c); if (occ[r] && !lab[r]) { lab[r] = L; queue[tail++] = r; }
+      }
+    }
+    sizes.push(tail);
+  }
+  let big = 0; for (const n of sizes) if (n > big) big = n;
+  if (!big) return null;
+  const keep = sizes.map((n) => n >= big * 0.2 && n > 0);
+  const topOcc = new Uint8Array(N), baseOcc = occ.slice(); let nTop = 0, jl = ny;
+  for (let q = 0; q < N; q++) if (lab[q] && keep[lab[q]]) { topOcc[q] = 1; baseOcc[q] = 0; nTop++; jl = Math.min(jl, Math.floor(q / nx) % ny); }
+  // pieces left below the line that hang off the top part (a gun barrel dipping under the line) go with it: any base
+  // piece other than the biggest one that touches the top part
+  const blab = new Int32Array(N), bsizes = [0], touch = [false];
+  for (let q0 = 0; q0 < N; q0++) {
+    if (!baseOcc[q0] || blab[q0]) continue;
+    const L = bsizes.length; let head = 0, tail = 0, t = false; queue[tail++] = q0; blab[q0] = L;
+    while (head < tail) {
+      const q = queue[head++], i = q % nx, j = Math.floor(q / nx) % ny, k = Math.floor(q / NP);
+      for (let dk = -1; dk <= 1; dk++) for (let dj = -1; dj <= 1; dj++) for (let di = -1; di <= 1; di++) {
+        const a = i + di, b = j + dj, c = k + dk;
+        if (a < 0 || b < 0 || c < 0 || a >= nx || b >= ny || c >= nz) continue;
+        const r = a + nx * (b + ny * c);
+        if (topOcc[r]) t = true; else if (baseOcc[r] && !blab[r]) { blab[r] = L; queue[tail++] = r; }
+      }
+    }
+    bsizes.push(tail); touch.push(t);
+  }
+  let bmain = 0; for (let L = 1; L < bsizes.length; L++) if (bsizes[L] > bsizes[bmain]) bmain = L;
+  for (let q = 0; q < N; q++) if (blab[q] && blab[q] !== bmain && touch[blab[q]]) { baseOcc[q] = 0; topOcc[q] = 1; nTop++; }
+  let nBase = 0; for (let q = 0; q < N; q++) nBase += baseOcc[q];
+  if (!nTop || !nBase) return null;
+  // pivot: centre of the top part's lowest layer
+  let si = 0, sk = 0, sn = 0;
+  for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) if (topOcc[i + nx * (jl + ny * k)]) { si += i + 0.5; sk += k + 0.5; sn++; }
+  const pivot = [si / sn + o[0], jl + o[1], sk / sn + o[2]];
+  // base deck: re-colour the top faces the top part used to cover, from the visible deck on the same layer
+  const col = vox.col.slice(), face = new Map(vox.face), TOP = 2;
+  const above = (i, j, k) => (j + 1 < ny ? i + nx * (j + 1 + ny * k) : -1);
+  for (let j = 0; j < ny - 1; j++) {
+    const cnum = new Int32Array(NP).fill(-1), lay = [];
+    let targets = 0;
+    for (let k = 0; k < nz; k++) for (let i = 0; i < nx; i++) {
+      const q = i + nx * (j + ny * k); if (!baseOcc[q]) continue;
+      const u = above(i, j, k);
+      if (topOcc[u]) { targets++; continue; }
+      if (!occ[u]) { const c = vox.face.get(q * 6 + TOP); cnum[i + nx * k] = c !== undefined ? c : col[q]; lay.push(i + nx * k); }
+    }
+    if (!targets || !lay.length) continue;
+    for (let h = 0; h < lay.length; h++) {
+      const p = lay[h], i = p % nx, k = (p - i) / nx;
+      for (const [a, c] of [[i + 1, k], [i - 1, k], [i, k + 1], [i, k - 1]]) {
+        if (a < 0 || c < 0 || a >= nx || c >= nz) continue;
+        const r = a + nx * c, q = a + nx * (j + ny * c);
+        if (cnum[r] >= 0 || !baseOcc[q] || !topOcc[above(a, j, c)]) continue;
+        cnum[r] = cnum[p]; col[q] = cnum[p]; face.set(q * 6 + TOP, cnum[p]); lay.push(r);
+      }
+    }
+  }
+  return { base: { ...vox, occ: baseOcc, col, face }, top: { ...vox, occ: topOcc }, pivot, cut: cut + o[1], counts: [nBase, nTop] };
+}
+
+/**
  * Greedy mesh: merges coplanar faces of identical colour (and identical ambient occlusion) into rectangles.
  * Ambient occlusion ported from fenomas/noa (MIT, src/lib/terrainMesher.js packAOMask / decideTriDir):
  * each face corner gets a level from its three neighbours on the open side: 1 flat, 2 beside one wall,

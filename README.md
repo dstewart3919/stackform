@@ -58,6 +58,17 @@ Stackform credits: Kenney racing and pixel-platformer packs (CC0) and free itch.
 - **Stage views** (Voxel mode, chips at the bottom right of the stage), after Stackform's viewport: *Solid* (merged mesh), *Layers* (one textured layer per voxel row, spread apart like a sprite stack, lower layers slightly darker), *Slices* (front to back) and *Cubes* (every visible voxel as its own cube). **Fly in** sends the layers in one after another (Stackform timing: 0.07 s apart, or 0.045 s past 24 layers, 0.5 s each). It's off when the system asks for reduced motion.
 - **Black underside**: Voxel colours every downward face black (cubes with nothing below them in Cubes view); Smooth maps downward-facing triangles to black. It applies to the stage and to .glb and .obj exports; .vox keeps the original colours.
 
+## Parts: turrets and rotors (Voxel)
+
+A turret or a rotor fused to its body hides the deck under it in every view, can't turn, and its thin parts break up. **Split into base and top part** (panel, Parts) cuts the voxel model at a height:
+
+- **Split height** sets the line (a coral guide shows it on the stage while you drag). The biggest piece above the line becomes the top part, with any other piece above it at least a fifth its size; smaller pieces stay with the base. Pieces below the line that hang off the top part and aren't the main body (a gun barrel dipping under the line) go with the top part.
+- The top part turns around the centre of its lowest layer (where a turret ring or rotor mast meets the base). **Turn top part** sets the angle; **Spin top part** spins it (rotors).
+- The base deck that the top part hid in every view is coloured from the visible deck around it on the same layer.
+- Edits still work on the whole model, including on a turned top part. Layers, Slices and Cubes show the model unsplit.
+- **Exports:** .glb has a "base" mesh and a "top" node whose origin is the pivot, facing forward, so an engine can turn it. .obj has two objects, `<name>_base` and `<name>_top`. .vox has two models of the full grid size, lined up, named "base" and "top".
+- Library presets: the grey battle tank (60%) and the marsh tank (68%) load split. Per-model `settings` in `models.json` can set `split` and `splitAt`.
+
 ## Depth refine (automatic, no controls)
 
 Silhouettes cannot see dents, so a model built from outlines alone fills every hollow. Where a view carries an estimated depth map, the builders use it:

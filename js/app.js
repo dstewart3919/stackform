@@ -5,7 +5,7 @@ import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
 import { VIEWS, VIEW_SETS, SAMPLES, sampleViews, loadRaw, flipRaw, splitSheet, rawToCanvas, prepView, prepHeight, prepDepth } from './views.js';
 import { photoLike, estimateDepth, setDepthStatus } from './depth.js';
-import { buildVoxels, buildFromSlices, applyEdits, voxAt, voxOrigin, meshVoxels, voxStats, buildInflate, buildSmooth, hasDepthViews, voxelDims } from './build.js';
+import { buildVoxels, buildFromSlices, applyEdits, voxAt, voxOrigin, splitVox, meshVoxels, voxStats, buildInflate, buildSmooth, hasDepthViews, voxelDims } from './build.js';
 import { writeOBJ, writeVOX } from './export.js';
 import { makeZip } from './core/zip.js';
 import { openPicker } from './library.js';
@@ -28,7 +28,7 @@ const DEFAULTS = {
   count: 1, mode: 'inflate', maskMode: 'alpha', keyTol: 0.2, size: 1,
   res: 0, depth: 4, vDepth: 1, vRound: 0, biasTop: 1, biasMid: 1, biasBot: 1, depthMode: 'flat', bias: 0.6, minDepth: 0.25, invert: false, anchor: 'centre', fusion: 1, aiDepth: true, aiCarve: 1,
   shape: 'inflate', inflate: 0.117, depthScale: 0.05, lumaWeight: 0.6, backRatio: 0.55, plate: 0.033, blur: 2, roundness: 1,
-  smoothRes: 110, smooth: 3, crisp: true, maxTris: 40000, dropOutline: true, smoothColour: 'texture', repair: true, groundFit: true, morphFB: true, useSlices: true, ao: 1, profile: 'poisson', blackBottom: false, stageView: 'solid', flyIn: true,
+  smoothRes: 110, smooth: 3, crisp: true, maxTris: 40000, dropOutline: true, smoothColour: 'texture', repair: true, groundFit: true, morphFB: true, useSlices: true, ao: 1, profile: 'poisson', blackBottom: false, stageView: 'solid', flyIn: true, split: false, splitAt: 0.6, partYaw: 0, partSpin: false,
   pixelOn: false, pixel: 4, outline: 1, outlineColor: '#120d1f', toon: true, palette: '', steps: 0, dither: 0,
   sheetDirs: 8, sheetH: 64, sheetElev: 30,
 };
@@ -100,11 +100,12 @@ function renderStageChips() {
 }
 renderer.setAnimationLoop(() => {
   if (S.spin) { root.rotation.y += 0.008; dirty = true; }
-  stageGroup.rotation.y = root.rotation.y;
+  stageGroup.rotation.y = root.rotation.y; guide.rotation.y = root.rotation.y;
+  if (topPivot) { if (P.partSpin) { topPivot.rotation.y += 0.35; dirty = true; } else if (topPivot.rotation.y !== P.partYaw * Math.PI / 180) { topPivot.rotation.y = P.partYaw * Math.PI / 180; dirty = true; } }
   if (flights.length && stepFlights(flights, (performance.now() - flightT0) / 1000)) dirty = true;
   if (controls.update()) dirty = true;
   if (!dirty) return; dirty = false;
-  if (P.pixelOn && root.children.length) pv.render(scene, camera, modelSphere, [ground, grid, cursor], '#3b3360'); // lighter stage so dark outlines read
+  if (P.pixelOn && root.children.length) pv.render(scene, camera, modelSphere, [ground, grid, cursor, guide], '#3b3360'); // lighter stage so dark outlines read
   else renderer.render(scene, camera);
 });
 
@@ -143,13 +144,36 @@ function materialOf(m, extra = {}) {
   const map = textureOf(m);
   return new THREE.MeshStandardMaterial({ vertexColors: !map, map, roughness: m.flat ? 0.85 : map ? 0.62 : 0.6, metalness: map ? 0.05 : 0, ...extra });
 }
-function show(m) {
-  for (const c of root.children) { c.geometry.dispose(); c.material.map?.dispose(); c.material.dispose(); }
-  root.clear();
-  const mat = materialOf(m, { envMapIntensity: 0.5, flatShading: m.flat, wireframe: S.wire });
-  const mesh = new THREE.Mesh(geometryOf(m), mat); mesh.castShadow = mesh.receiveShadow = true; mesh.name = 'model';
-  root.add(mesh); S.mesh = m; frame();
-  new THREE.Box3().setFromObject(mesh).getBoundingSphere(modelSphere); redraw();
+// Split models: the top part (turret, rotor) hangs from topPivot, placed on its pivot; its mesh is shifted back by
+// the pivot, so the mesh's own space is still model space (picking and exports rely on that).
+let topPivot = null;
+const guide = new THREE.Mesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), new THREE.MeshBasicMaterial({ color: 0xff7a59, transparent: true, opacity: 0.4, side: THREE.DoubleSide, depthWrite: false }));
+guide.visible = false; guide.renderOrder = 2; scene.add(guide);
+let guideT = 0;
+function showGuide() {
+  const v = S.vox; if (!v) return;
+  const s = v.size, bd = v.baseDims || v.dims;
+  guide.position.set(0, Math.round(P.splitAt * bd[1]) * s, 0); guide.scale.set(bd[0] * s * 1.25, 1, bd[2] * s * 1.25);
+  guide.visible = true; redraw(); clearTimeout(guideT); guideT = setTimeout(() => { guide.visible = false; redraw(); }, 1400);
+}
+function meshObj(m, name) {
+  const mesh = new THREE.Mesh(geometryOf(m), materialOf(m, { envMapIntensity: 0.5, flatShading: m.flat, wireframe: S.wire }));
+  mesh.castShadow = mesh.receiveShadow = true; mesh.name = name; return mesh;
+}
+function show(m, top = null, pivot = null) {
+  root.traverse((c) => { if (c.isMesh) { c.geometry.dispose(); c.material.map?.dispose(); c.material.dispose(); } });
+  root.clear(); topPivot = null;
+  const mesh = meshObj(m, 'model'); root.add(mesh); S.mesh = m; S.topMesh = top; S.pivot = pivot;
+  const box = new THREE.Box3().setFromObject(mesh);
+  if (top) {
+    topPivot = new THREE.Group(); topPivot.name = 'top'; topPivot.position.fromArray(pivot); topPivot.rotation.y = P.partYaw * Math.PI / 180;
+    const tm = meshObj(top, 'top-mesh'); tm.position.set(-pivot[0], -pivot[1], -pivot[2]); topPivot.add(tm); root.add(topPivot);
+    // room for the top part at any angle: its reach around the pivot, on every side
+    const g = tm.geometry; g.computeBoundingBox(); const tb = g.boundingBox; let r = 0;
+    for (const x of [tb.min.x, tb.max.x]) for (const z of [tb.min.z, tb.max.z]) r = Math.max(r, Math.hypot(x - pivot[0], z - pivot[2]));
+    box.union(new THREE.Box3(new THREE.Vector3(pivot[0] - r, tb.min.y, pivot[2] - r), new THREE.Vector3(pivot[0] + r, tb.max.y, pivot[2] + r)));
+  }
+  frame(); box.getBoundingSphere(modelSphere); redraw();
 }
 
 // ================= build =================
@@ -216,17 +240,28 @@ function runJob(job) {
       const base = r.vox;
       if (S.baseVox && S.edits.length && base.dims.join() !== S.baseVox.dims.join()) { S.edits = []; S.redo = []; note('The grid size changed, so your voxel edits were cleared.'); }
       S.baseVox = base; remeshVox();
-    } else { S.baseVox = null; S.vox = null; show(r.mesh); refreshStage(); }
+    } else { S.baseVox = null; S.vox = null; S.parts = null; show(r.mesh); refreshStage(); }
     $('#err').hidden = true; stats(performance.now() - t0);
   }).catch((e) => { console.error(e); $('#err').textContent = e.message; $('#err').hidden = false; })
     .finally(() => { running = false; renderTools(); if (queued) { const j = queued; queued = null; runJob(j); } else $('#busy').hidden = true; });
 }
-function remeshVox() { S.vox = applyEdits(S.baseVox, S.edits); show(meshVoxels(S.vox, P.ao, P.blackBottom)); refreshStage(); }
+function remeshVox() {
+  S.vox = applyEdits(S.baseVox, S.edits);
+  S.parts = P.split ? splitVox(S.vox, P.splitAt) : null;
+  if (S.parts) {
+    const s = S.vox.size, O = voxOrigin(S.vox), p = S.parts.pivot;
+    show(meshVoxels(S.parts.base, P.ao, P.blackBottom), meshVoxels(S.parts.top, P.ao, P.blackBottom), [O[0] + p[0] * s, p[1] * s, O[2] + p[2] * s]);
+  } else show(meshVoxels(S.vox, P.ao, P.blackBottom));
+  refreshStage();
+}
+let remeshT = 0;
+const remeshSoon = () => { clearTimeout(remeshT); remeshT = setTimeout(() => { if (S.baseVox) { remeshVox(); stats(); } }, 50); };
 function stats(ms) {
   const m = S.mesh; if (!m) return;
-  const tris = m.index.length / 3; let s = `${tris.toLocaleString()} triangles`;
+  const tris = (m.index.length + (S.topMesh ? S.topMesh.index.length : 0)) / 3; let s = `${tris.toLocaleString()} triangles`;
   if (S.vox) { const v = voxStats(S.vox); s = `${S.vox.dims.join(' × ')} grid · ${v.voxels.toLocaleString()} voxels · ${v.colors} colours\n${s}`; if (S.edits.length) s += ` · ${S.edits.length} edit${S.edits.length > 1 ? "s" : ""}`; }
   if (ms != null) s += ` · ${Math.round(ms)} ms`;
+  if (S.vox && P.split) s += S.parts ? `\nParts: base ${S.parts.counts[0].toLocaleString()} · top ${S.parts.counts[1].toLocaleString()} voxels` : '\nParts: nothing above the split line';
   if (S.vox?.exact) s += '\nExact voxels from the slice stack';
   else if (S.baseVox?.check) {
     const parts = Object.entries(S.baseVox.check).map(([k, v]) => `${k} ${Math.round(v * 100)}%`);
@@ -280,7 +315,7 @@ function browse() {
     if (m.kind === 'sample') { loadSample(m.sample, true); if (SAMPLES[m.sample].kind === 'sprite' && P.count > 2) P.count = 1; }
     else {
       S.sample = null; S.raws = m.raws; S.slices = m.slices || null; S.title = m.name; S.modelId = m.id; P.count = m.count;
-      Object.assign(P, { vDepth: 1, vRound: 0, biasTop: 1, biasMid: 1, biasBot: 1 }, m.settings || {}); // per-model presets (planets: round)
+      Object.assign(P, { vDepth: 1, vRound: 0, biasTop: 1, biasMid: 1, biasBot: 1, split: false, partYaw: 0, partSpin: false }, m.settings || {}); // per-model presets (planets: round)
       if (m.kind === 'library') P.mode = 'voxel'; // Stackform models are drawn for the voxel hull
       else if (m.kind !== 'pose' && P.mode === 'inflate') P.mode = 'voxel';
       if (m.pose === 'side') note('This is a side pose: it is extruded as a profile. Pick 1 view and Voxel or Inflate.');
@@ -389,6 +424,12 @@ function renderPanel() {
       slider('Top bias', 'biasTop', 0.25, 2, 0.05, x100), slider('Middle bias', 'biasMid', 0.25, 2, 0.05, x100), slider('Bottom bias', 'biasBot', 0.25, 2, 0.05, x100),
       el('p', { class: 'note' }, `${depthViews ? 'Depth scale stretches or squashes front to back. ' : ''}Roundness cuts each row toward the ellipse of its front and side widths (rows with a gap stay square). The third with the highest bias keeps full depth; the others get thinner.`),
       el('div', { class: 'btns' }, el('button', { class: 'btn', onclick: () => { Object.assign(P, { vDepth: 1, vRound: 0, biasTop: 1, biasMid: 1, biasBot: 1 }); saveP(); renderPanel(); rebuild(0); } }, 'Reset depth and shape')));
+    panel.append(el('h2', {}, 'Parts'), check('Split into base and top part', 'split', () => { renderPanel(); remeshSoon(); if (P.split) showGuide(); }));
+    if (P.split) panel.append(
+      slider('Split height', 'splitAt', 0.05, 0.95, 0.01, pct, () => { showGuide(); remeshSoon(); }),
+      slider('Turn top part', 'partYaw', -180, 180, 1, (v) => `${v}°`, redraw),
+      check('Spin top part (rotors)', 'partSpin', redraw),
+      el('p', { class: 'note' }, 'For turrets and rotors. Put the line where the top part sits on the base: the biggest piece above it becomes the top part, and it turns around the centre of its lowest layer. The deck it hid is coloured from the deck around it. Exports keep the parts separate: a "top" node with its origin on the pivot in .glb, two objects in .obj, two models in .vox.'));
   } else if (P.mode === 'inflate') {
     panel.append(el('p', { class: 'segnote' }, 'Puffs the silhouette from its edges and embosses the image brightness (or a height map) into the surface, then wraps the image on as a texture.'),
       select('Shape', 'shape', [['inflate', 'Inflate (pseudo full 3D)'], ['cutout', 'Cutout (flat back)'], ['relief', 'Bas-relief plate']], () => { renderPanel(); rebuild(); }), profileSelect());
@@ -461,7 +502,7 @@ function cellAt(ev) {
   root.updateMatrixWorld();
   const hit = ray.intersectObject(root, true)[0];
   if (hit) {
-    const p = root.worldToLocal(hit.point.clone()), n = hit.face.normal.clone();
+    const p = hit.object.worldToLocal(hit.point.clone()), n = hit.face.normal.clone();
     p.addScaledVector(n, (S.tool === 'add' ? 0.5 : -0.5) * s);
     return toCell(p);
   }
@@ -483,7 +524,9 @@ canvas.addEventListener('pointermove', (e) => {
   if (!c || !v) { cursor.visible = false; return; }
   if (c[1] < 0 || c[1] > 255) { cursor.visible = false; return; }
   const s = v.size, O = voxOrigin(v); cursor.scale.setScalar(s * 1.02);
-  cursor.position.set(O[0] + (c[0] + 0.5) * s, (c[1] + 0.5) * s, O[2] + (c[2] + 0.5) * s).applyMatrix4(root.matrixWorld);
+  cursor.position.set(O[0] + (c[0] + 0.5) * s, (c[1] + 0.5) * s, O[2] + (c[2] + 0.5) * s);
+  const inTop = topPivot && S.parts && voxAt(S.parts.top, c[0], c[1], c[2]) !== null;
+  if (inTop) topPivot.children[0].localToWorld(cursor.position); else cursor.position.applyMatrix4(root.matrixWorld);
   cursor.material.color.set(S.tool === 'erase' ? 0xffffff : 0xff5d73); cursor.visible = true; redraw();
 });
 canvas.addEventListener('pointerleave', () => { cursor.visible = false; redraw(); });
@@ -501,7 +544,7 @@ canvas.addEventListener('pointerup', (e) => {
 
 // ================= toolbar =================
 $('#btnFrame').onclick = () => { frame(true); redraw(); };
-$('#btnWire').onclick = (e) => { S.wire = !S.wire; e.currentTarget.classList.toggle('on', S.wire); for (const c of root.children) c.material.wireframe = S.wire; redraw(); };
+$('#btnWire').onclick = (e) => { S.wire = !S.wire; e.currentTarget.classList.toggle('on', S.wire); root.traverse((c) => { if (c.isMesh) c.material.wireframe = S.wire; }); redraw(); };
 const syncPixelChip = () => $('#btnPixel').classList.toggle('on', !!P.pixelOn);
 $('#btnPixel').onclick = () => { P.pixelOn = !P.pixelOn; saveP(); syncPixelChip(); renderPanel(); redraw(); };
 syncPixelChip();
@@ -519,8 +562,9 @@ function openExport() {
   if (exp.fmt === 'vox' && P.mode !== 'voxel') exp.fmt = 'glb';
   const box = el('div', { class: 'dlg', role: 'dialog', 'aria-label': 'Export' });
   const fmts = [['glb', '.glb'], ['obj', '.obj + .mtl'], ...(P.mode === 'voxel' ? [['vox', '.vox']] : []), ['sheet', 'Sprite sheet']];
+  const partsNote = S.topMesh ? { glb: ' Split model: the base and a "top" node, whose origin is on the pivot so it can turn.', obj: ' Split model: base and top part are separate objects.', vox: ' Split model: base and top part are two models.', sheet: '' } : {};
   const desc = { sheet: 'Turnaround sprite sheet rendered with the Pixel view settings (outline, toon, palette), transparent background. Zip of the .png and a .json with frame size and the yaw of each frame (0 = front, 90 = right view, 180 = back, 270 = left view).', glb: 'One binary glTF (vertex colours, or the embedded texture for Inflate). Opens in Blender, Unity, Godot, three.js.', obj: 'Zip of .obj and .mtl (plus the .png texture for Inflate). Voxel models get one material per colour; Smooth models carry vertex colours.', vox: 'MagicaVoxel file, one cube per voxel with a palette of up to 255 colours.' };
-  const d = el('p', { class: 'note' }, desc[exp.fmt]);
+  const d = el('p', { class: 'note' }, desc[exp.fmt] + (partsNote[exp.fmt] || ''));
   const sheetBox = el('div', { class: 'sheetopts' });
   const drawSheet = () => {
     sheetBox.innerHTML = ''; if (exp.fmt !== 'sheet') return;
@@ -533,7 +577,7 @@ function openExport() {
       preview);
     upd();
   };
-  const draw = () => { box.querySelector('.seg')?.replaceWith(seg(fmts, exp.fmt, (f) => { exp.fmt = f; d.textContent = desc[f]; draw(); drawSheet(); })); };
+  const draw = () => { box.querySelector('.seg')?.replaceWith(seg(fmts, exp.fmt, (f) => { exp.fmt = f; d.textContent = desc[f] + (partsNote[f] || ''); draw(); drawSheet(); })); };
   const nameIn = el('input', { type: 'text', value: exp.name, 'aria-label': 'File name', oninput: (e) => { exp.name = e.target.value; } });
   const msg = el('p', { class: 'note' });
   box.append(el('h3', {}, 'Export'), el('div', { class: 'row' }, el('label', {}, 'File name'), nameIn), el('div', { class: 'seg' }), d, sheetBox, msg,
@@ -554,35 +598,44 @@ function renderSheet() {
   pv.set({ ...pixelOpts(), pixel: 1 });
   for (let i = 0; i < dirs; i++) {
     const yaw = (i * 360) / dirs, x = (i % cols) * W, y = Math.floor(i / cols) * H;
-    g.putImageData(pv.sprite(scene, [ground, grid, cursor], sph, yaw, +P.sheetElev, W, H), x, y);
+    g.putImageData(pv.sprite(scene, [ground, grid, cursor, guide], sph, yaw, +P.sheetElev, W, H), x, y);
     frames.push({ index: i, yaw, x, y });
   }
   pv.set(pixelOpts()); root.rotation.y = rotY; root.updateMatrixWorld(); redraw();
   return { canvas: c, meta: { frameWidth: W, frameHeight: H, columns: cols, rows, elevation: +P.sheetElev, yaw: '0 = front, 90 = right view, 180 = back, 270 = left view', frames, pixelView: pixelOpts() } };
 }
 function closeExport() { document.querySelector('.dlg')?.remove(); document.querySelector('.scrim')?.remove(); }
-const toGLB = (obj) => new Promise((res, rej) => new GLTFExporter().parse(obj, (r) => res(new Uint8Array(r)), rej, { binary: true }));
-async function doExport(msg) {
-  const name = slug(exp.name), m = S.mesh;
-  try {
-    let file;
-    if (exp.fmt === 'sheet') {
+const toGLB = (obj) => new Promise((res, rej) => new GLTFExporter().parse(obj, (r) => res(new Uint8Array(r)), rej, { binary: true, trs: true }));
+async function makeFile(fmt, name, msg = { textContent: '' }) {
+  const m = S.mesh; let file;
+    if (fmt === 'sheet') {
       const { canvas: c, meta } = renderSheet();
       const png = await new Promise((res) => c.toBlob(res, 'image/png'));
       file = { filename: `${name}_sheet.zip`, data: new Blob([makeZip([{ name: `${name}_sheet.png`, data: new Uint8Array(await png.arrayBuffer()) }, { name: `${name}_sheet.json`, data: JSON.stringify({ ...meta, image: `${name}_sheet.png` }, null, 2) }])], { type: 'application/zip' }) };
-    } else if (exp.fmt === 'glb') {
+    } else if (fmt === 'glb') {
       const mat = materialOf(m); mat.name = name;
-      const mesh = new THREE.Mesh(geometryOf(m), mat); mesh.name = name;
-      file = { filename: `${name}.glb`, data: new Blob([await toGLB(mesh)], { type: 'model/gltf-binary' }) };
-    } else if (exp.fmt === 'obj') {
-      const o = writeOBJ(m, name), files = [{ name: `${name}.obj`, data: o.obj }, { name: `${name}.mtl`, data: o.mtl }];
+      let obj = new THREE.Mesh(geometryOf(m), mat); obj.name = name;
+      if (S.topMesh) { // split: base mesh + a "top" node on the pivot holding the top mesh, at rest (facing forward)
+        const p = S.pivot, g = geometryOf(S.topMesh).clone().translate(-p[0], -p[1], -p[2]), tm = new THREE.Mesh(g, mat); tm.name = `${name}_top_mesh`; // clone: geometryOf shares the mesh's arrays
+        const top = new THREE.Object3D(); top.name = 'top'; top.position.fromArray(p); top.add(tm);
+        obj.name = 'base'; const grp = new THREE.Group(); grp.name = name; grp.add(obj, top); obj = grp;
+      }
+      file = { filename: `${name}.glb`, data: new Blob([await toGLB(obj)], { type: 'model/gltf-binary' }) };
+    } else if (fmt === 'obj') {
+      const o = writeOBJ(m, name, S.topMesh ? [{ mesh: m, name: `${name}_base` }, { mesh: S.topMesh, name: `${name}_top` }] : null), files = [{ name: `${name}.obj`, data: o.obj }, { name: `${name}.mtl`, data: o.mtl }];
       if (m.texture) { textureOf(m)?.dispose(); const png = await new Promise((res) => m.texCanvas.toBlob(res, 'image/png')); files.push({ name: `${name}.png`, data: new Uint8Array(await png.arrayBuffer()) }); }
       file = { filename: `${name}.zip`, data: new Blob([makeZip(files)], { type: 'application/zip' }) };
     } else {
-      const v = writeVOX(S.vox);
+      const v = writeVOX(S.vox, S.parts ? [{ vox: S.parts.base, name: 'base' }, { vox: S.parts.top, name: 'top' }] : null);
       if (v.reduced) msg.textContent = `Palette reduced to ${v.colors} colours to fit MagicaVoxel.`;
       file = { filename: `${name}.vox`, data: new Blob([v.data], { type: 'application/octet-stream' }) };
     }
+  return file;
+}
+async function doExport(msg) {
+  const name = slug(exp.name);
+  try {
+    const file = await makeFile(exp.fmt, name, msg);
     if (!downloads && window.claude?.use) { try { downloads = await window.claude.use('downloads'); } catch { /* ignore */ } }
     if (downloads) {
       try { await downloads.save(file); closeExport(); note(`Saved ${file.filename}`); }
@@ -600,9 +653,9 @@ $('#btnExport').onclick = openExport;
 function snapshot(size = 128, yaw = 35, elev = 25) {
   const sph = new THREE.Sphere(); new THREE.Box3().setFromObject(root).getBoundingSphere(sph);
   pv.set({ pixel: 1, outline: 0, toon: false, palette: '', steps: 0, dither: 0 });
-  const img = pv.sprite(scene, [ground, grid, cursor], sph, yaw, elev, size, size);
+  const img = pv.sprite(scene, [ground, grid, cursor, guide], sph, yaw, elev, size, size);
   pv.set(pixelOpts()); redraw();
   const c = document.createElement('canvas'); c.width = c.height = size; c.getContext('2d').putImageData(img, 0, 0); return c.toDataURL();
 }
-window.__ps = { snapshot, get busy() { return running || !!queued; }, P, S, rebuild, doBuild, renderPanel, loadSample, frame, voxelDims, root, pv, redraw, get workerOK() { return workerOK && !!worker; } };
+window.__ps = { camera, makeFile, remesh: () => { remeshVox(); stats(); }, snapshot, get busy() { return running || !!queued; }, P, S, rebuild, doBuild, renderPanel, loadSample, frame, voxelDims, root, pv, redraw, get workerOK() { return workerOK && !!worker; } };
 loadSample(S.sample); renderPanel(); doBuild();
