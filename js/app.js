@@ -3,7 +3,8 @@ import * as THREE from 'three';
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
-import { VIEWS, VIEW_SETS, SAMPLES, sampleViews, loadRaw, flipRaw, splitSheet, rawToCanvas, prepView, prepHeight } from './views.js';
+import { VIEWS, VIEW_SETS, SAMPLES, sampleViews, loadRaw, flipRaw, splitSheet, rawToCanvas, prepView, prepHeight, prepDepth } from './views.js';
+import { photoLike, estimateDepth, setDepthStatus } from './depth.js';
 import { buildVoxels, buildFromSlices, applyEdits, voxAt, voxOrigin, meshVoxels, voxStats, buildInflate, buildSmooth, hasDepthViews, voxelDims } from './build.js';
 import { writeOBJ, writeVOX } from './export.js';
 import { makeZip } from './core/zip.js';
@@ -25,7 +26,7 @@ const el = (tag, attrs = {}, ...kids) => {
 // ================= state =================
 const DEFAULTS = {
   count: 1, mode: 'inflate', maskMode: 'alpha', keyTol: 0.2, size: 1,
-  res: 0, depth: 4, vDepth: 1, vRound: 0, biasTop: 1, biasMid: 1, biasBot: 1, depthMode: 'flat', bias: 0.6, minDepth: 0.25, invert: false, anchor: 'centre', fusion: 1,
+  res: 0, depth: 4, vDepth: 1, vRound: 0, biasTop: 1, biasMid: 1, biasBot: 1, depthMode: 'flat', bias: 0.6, minDepth: 0.25, invert: false, anchor: 'centre', fusion: 1, aiDepth: true, aiCarve: 1,
   shape: 'inflate', inflate: 0.117, depthScale: 0.05, lumaWeight: 0.6, backRatio: 0.55, plate: 0.033, blur: 2, roundness: 1,
   smoothRes: 110, smooth: 3, crisp: true, maxTris: 40000, dropOutline: true, smoothColour: 'texture', repair: true, groundFit: true, morphFB: true, useSlices: true, ao: 1, profile: 'poisson', blackBottom: false, stageView: 'solid', flyIn: true,
   pixelOn: false, pixel: 4, outline: 1, outlineColor: '#120d1f', toon: true, palette: '', steps: 0, dither: 0,
@@ -160,9 +161,18 @@ function preparedViews() {
     const up = P.mode === 'voxel' ? 0 : 160, ck = `${k}|${P.maskMode}|${P.keyTol}|${up}|${up && P.dropOutline}`;
     let v = prepCache.get(e); if (!v || v.ck !== ck) { v = { ck, view: prepView(e.raw, { ...P, dropOutline: up && P.dropOutline }, up) }; prepCache.set(e, v); }
     const view = v.view; if (!view) { out[k] = null; continue; }
-    out[k] = { ...view, height: e.height ? prepHeight(e.height, view) : undefined, shapeOnly: !!e.shapeOnly };
+    if (e.depth && v.depthOf !== e.depth) { v.depthOf = e.depth; v.depth = prepDepth(e.depth, view) || undefined; }
+    out[k] = { ...view, height: e.height ? prepHeight(e.height, view) : undefined, depth: e.depth && P.aiDepth !== false ? v.depth : undefined, shapeOnly: !!e.shapeOnly };
   }
   return out;
+}
+
+// Hidden refinement: photo-like uploads get an estimated depth map (see depth.js); the model rebuilds when it lands.
+setDepthStatus((msg) => { const e = $('#depthmsg'); if (e) { e.textContent = msg; e.hidden = !msg; } });
+function wantDepth(e) {
+  if (P.aiDepth === false || e.depth || e.depthAsked || !photoLike(e.raw)) return;
+  e.depthAsked = true;
+  estimateDepth(e.raw).then((d) => { if (d && Object.values(S.raws).includes(e)) { e.depth = d; renderPanel(); rebuild(0); } });
 }
 
 let timer = 0;
@@ -193,6 +203,7 @@ function doBuild() {
   let views;
   try { views = preparedViews(); if (!Object.values(views).some(Boolean)) throw new Error('Add a front image (or pick a sample) to start.'); }
   catch (e) { $('#err').textContent = e.message; $('#err').hidden = false; return; }
+  for (const k of keys()) if (S.raws[k]) wantDepth(S.raws[k]);
   runJob({ mode: P.mode, views, P: { ...P }, slices: P.mode === 'voxel' && P.useSlices && S.slices ? S.slices : null });
 }
 function runJob(job) {
@@ -219,6 +230,7 @@ function stats(ms) {
   if (S.vox?.exact) s += '\nExact voxels from the slice stack';
   else if (S.baseVox?.check) {
     const parts = Object.entries(S.baseVox.check).map(([k, v]) => `${k} ${Math.round(v * 100)}%`);
+    if (S.baseVox.carved?.total) s += `\nDepth refine: ${S.baseVox.carved.total.toLocaleString()} voxels carved`;
     if (parts.length) s += `\nKept: ${parts.join(' · ')}` + (Object.values(S.baseVox.check).some((v) => v < 0.9) ? ' ⚠' : '');
   }
   $('#stats').textContent = s;
@@ -360,7 +372,8 @@ function renderPanel() {
     panel.append(el('p', { class: 'segnote' }, depthViews ? 'Every pixel becomes a cube; the views carve the block they agree on.' : 'Every pixel becomes a column of cubes; choose how deep each column goes.'));
     panel.append(slider('Resolution', 'res', 0, 128, 1, (v) => (v ? `${v}` : 'native')));
     if (!depthViews) {
-      panel.append(select('Depth', 'depthMode', [['flat', 'Flat extrude'], ['bias', 'Thicker in the middle'], ['height', 'From brightness / height map']], () => { renderPanel(); rebuild(); }),
+      const aiOn = P.aiDepth !== false && views.some((k) => S.raws[k]?.depth && !S.raws[k].height);
+      panel.append(select('Depth', 'depthMode', [['flat', aiOn ? 'Flat + estimated depth' : 'Flat extrude'], ['bias', aiOn ? 'Thicker in the middle + estimated depth' : 'Thicker in the middle'], ['height', aiOn ? 'From estimated depth / height map' : 'From brightness / height map']], () => { renderPanel(); rebuild(); }),
         slider('Thickness', 'depth', 1, 64, 1, (v) => `${v} vox`));
       if (P.depthMode === 'bias') panel.append(slider('Bulge', 'bias', 0.1, 2, 0.05, (v) => v.toFixed(2)), profileSelect());
       if (P.depthMode === 'height') panel.append(slider('Minimum depth', 'minDepth', 0, 1, 0.01, pct), check('Invert (dark = raised)', 'invert'));

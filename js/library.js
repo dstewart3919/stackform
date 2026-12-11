@@ -1,5 +1,5 @@
 // Model picker window: Pixel Sculpt samples, the Stackform model library (multi-view folders) and single poses.
-import { SAMPLES, sampleViews, rasterize, flipRaw, rawToCanvas } from './views.js';
+import { SAMPLES, sampleViews, rasterize, flipRaw, rawToCanvas, depthFromRaw, flipDepth } from './views.js';
 
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 let lib = null, poses = null, loading = null;
@@ -37,12 +37,14 @@ export async function libraryRaws(m) {
   const v = m.views, raws = {}, so = new Set(m.shapeOnly || []);
   // shapeOnly: views Stackform generated from the front sprite (striped colours). They shape the model but don't paint it.
   const src = { front: 'front', back: 'back', left: 'side', right: 'side', top: 'top', bottom: 'bottom' };
-  const put = (k, raw) => { raws[k] = { raw, name: m.name, shapeOnly: so.has(src[k]) }; };
-  if (v.front) put('front', await rawOf(v.front));
-  if (v.back) put('back', await rawOf(v.back));
-  if (v.side) { const s = await rawOf(v.side); put('right', s); put('left', flipRaw(s, 'h')); }
-  if (v.top) put('top', await rawOf(v.top));
-  if (v.bottom) put('bottom', flipRaw(await rawOf(v.bottom), 'v'));
+  // depth: optional baked depth maps (white = near), one per view image, laid out exactly like that image
+  const dm = {}; for (const [k, uri] of Object.entries(m.depth || {})) dm[k] = depthFromRaw(await rawOf(uri));
+  const put = (k, raw, depth) => { raws[k] = { raw, name: m.name, shapeOnly: so.has(src[k]) }; if (depth) raws[k].depth = depth; };
+  if (v.front) put('front', await rawOf(v.front), dm.front);
+  if (v.back) put('back', await rawOf(v.back), dm.back);
+  if (v.side) { const s = await rawOf(v.side); put('right', s, dm.side); put('left', flipRaw(s, 'h'), dm.side && flipDepth(dm.side, 'h')); }
+  if (v.top) put('top', await rawOf(v.top), dm.top);
+  if (v.bottom) put('bottom', flipRaw(await rawOf(v.bottom), 'v'), dm.bottom && flipDepth(dm.bottom, 'v'));
   const slices = m.slices ? await Promise.all(m.slices.map(rawOf)) : null; // exact voxel layers, bottom first
   return { raws, slices, settings: m.settings || null, count: v.bottom ? 6 : v.top ? 4 : v.side ? 3 : v.back ? 2 : 1 };
 }

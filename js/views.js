@@ -106,7 +106,7 @@ export function prepView(raw0, p, minRes = 0) {
   let dmax = 1; for (let i = 0; i < dist.length; i++) if (dist[i] < 1e8 && dist[i] > dmax) dmax = dist[i];
   const dome = new Float32Array(cw * ch);
   for (let i = 0; i < dome.length; i++) { const t = Math.min(1, dist[i] / dmax); dome[i] = Math.sqrt(Math.max(0, 1 - (1 - t) * (1 - t))); }
-  return { w: cw, h: ch, aspect: cw / ch, mask: m, rgb, lum, dome, dmax };
+  return { w: cw, h: ch, aspect: cw / ch, mask: m, rgb, lum, dome, dmax, box: [x0 / w, y0 / h, cw / w, ch / h] };
 }
 
 /** Give transparent pixels the colour of the nearest opaque one, so smoothed edges never sample black. */
@@ -160,6 +160,47 @@ export function prepHeight(raw, view) {
     const i = (sy * raw.w + sx) * 4; out[y * view.w + x] = (raw.rgba[i] + raw.rgba[i + 1] + raw.rgba[i + 2]) / 765;
   }
   return out;
+}
+
+/** Greyscale image (white = near) -> a depth field {w, h, data 0..1} aligned with that image. */
+export function depthFromRaw(raw) {
+  const data = new Float32Array(raw.w * raw.h);
+  for (let i = 0; i < data.length; i++) data[i] = raw.rgba[i * 4] / 255;
+  return { w: raw.w, h: raw.h, data };
+}
+export function flipDepth(d, dir) {
+  const { w, h } = d, data = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) data[y * w + x] = d.data[(dir === 'v' ? h - 1 - y : y) * w + (dir === 'h' ? w - 1 - x : x)];
+  return { w, h, data };
+}
+/**
+ * Estimated depth for the whole source image -> Float32 0..1 (1 = nearest the camera) on a prepared view:
+ * cropped with the view's own box, stretched between the 1st and 99.5th percentile inside the cut-out and
+ * lightly smoothed, as the statue tool builds its height map.
+ */
+export function prepDepth(d, view) {
+  const { w, h, mask } = view, [bx, by, bw, bh] = view.box || [0, 0, 1, 1], n = w * h;
+  let out = new Float32Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const fx = Math.max(0, Math.min(d.w - 1, (bx + ((x + 0.5) / w) * bw) * d.w - 0.5)), fy = Math.max(0, Math.min(d.h - 1, (by + ((y + 0.5) / h) * bh) * d.h - 0.5));
+    const x0 = Math.floor(fx), y0 = Math.floor(fy), x1 = Math.min(d.w - 1, x0 + 1), y1 = Math.min(d.h - 1, y0 + 1), ax = fx - x0, ay = fy - y0;
+    out[y * w + x] = (d.data[y0 * d.w + x0] * (1 - ax) + d.data[y0 * d.w + x1] * ax) * (1 - ay) + (d.data[y1 * d.w + x0] * (1 - ax) + d.data[y1 * d.w + x1] * ax) * ay;
+  }
+  const vals = []; for (let i = 0; i < n; i++) if (mask[i]) vals.push(out[i]);
+  if (!vals.length) return out;
+  vals.sort((a, b) => a - b);
+  const lo = vals[Math.floor(vals.length * 0.01)], hi = vals[Math.min(vals.length - 1, Math.floor(vals.length * 0.995))], span = hi - lo;
+  if (!(span > 1e-6)) return null;
+  for (let i = 0; i < n; i++) out[i] = Math.max(0, Math.min(1, (out[i] - lo) / span));
+  // one masked 3x3 smooth, so single-pixel noise cannot become a pit
+  const sm = new Float32Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const i = y * w + x; if (!mask[i]) { sm[i] = out[i]; continue; }
+    let s = 0, c = 0;
+    for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) { const X = x + dx, Y = y + dy; if (X < 0 || Y < 0 || X >= w || Y >= h || !mask[Y * w + X]) continue; s += out[Y * w + X]; c++; }
+    sm[i] = s / c;
+  }
+  return sm;
 }
 
 export function distanceTransform(mask, w, h) {
@@ -385,6 +426,6 @@ export function flipPrepped(v, dir) {
     }
     return o;
   };
-  out.mask = flip(v.mask); out.rgb = flip(v.rgb, 3); out.lum = flip(v.lum); out.dome = flip(v.dome); out.height = flip(v.height);
+  out.mask = flip(v.mask); out.rgb = flip(v.rgb, 3); out.lum = flip(v.lum); out.dome = flip(v.dome); out.height = flip(v.height); out.depth = flip(v.depth);
   return out;
 }

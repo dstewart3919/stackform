@@ -58,6 +58,16 @@ Stackform credits: Kenney racing and pixel-platformer packs (CC0) and free itch.
 - **Stage views** (Voxel mode, chips at the bottom right of the stage), after Stackform's viewport: *Solid* (merged mesh), *Layers* (one textured layer per voxel row, spread apart like a sprite stack, lower layers slightly darker), *Slices* (front to back) and *Cubes* (every visible voxel as its own cube). **Fly in** sends the layers in one after another (Stackform timing: 0.07 s apart, or 0.045 s past 24 layers, 0.5 s each). It's off when the system asks for reduced motion.
 - **Black underside**: Voxel colours every downward face black (cubes with nothing below them in Cubes view); Smooth maps downward-facing triangles to black. It applies to the stage and to .glb and .obj exports; .vox keeps the original colours.
 
+## Depth refine (automatic, no controls)
+
+Silhouettes cannot see dents, so a model built from outlines alone fills every hollow. Where a view carries an estimated depth map, the builders use it:
+
+- **Where depth comes from.** Photo-like uploads (200 px or more, not block-upscaled pixel art, 400+ colours) are run through Depth Anything V2 Small in a worker (`js/depth.js`, `depth/`, taken from the image-to-statue tool). The model and runtime are about 51 MB and load once, on the first such image. Library models can carry baked maps instead (`depth` in `models.json`, white = near, one per view image); the two hypercars and the grey battle tank do. Pixel-art sprites get none.
+- **3+ views (Voxel).** Each view's depth is fitted to the hull's own first-hit depth (scale, offset, tilt). Where the fitted depth lies 2+ voxels behind the hull, the voxels in front are carved, at most half of the run and 30% of the grid along that ray. A cut that would leave another view's ray with under 30% of its voxels is given back whole, so every outline (the Kept figures) is unchanged. A view whose depth does not agree with the hull (correlation under 0.55) is skipped. The stage reports "Depth refine: N voxels carved".
+- **1-2 views.** Voxel: the depth map scales the thickness (40-100%), in every Depth mode; the Depth menu says "+ estimated depth" while it applies. Inflate: the depth map stands in for the height map. A height map you add yourself always wins.
+- **If the model cannot load or run**, nothing changes: builds are the same as without it. `aiDepth: false` in the saved settings turns it off; `aiCarve` scales the carve.
+- Smooth mode does not use depth yet.
+
 ## Clean-up (Voxel and Smooth)
 
 Ported from Stackform's builder after an audit of all 202 library models. The worst view of each model went from 89.5% to 99% coverage on average; 60 models had been losing more than 15% of a view, and 4 still do.

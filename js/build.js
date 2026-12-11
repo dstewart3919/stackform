@@ -185,7 +185,7 @@ function padView(v, nw, nh, ay) {
     }
     return o;
   };
-  return { ...v, w: nw, h: nh, aspect: nw / nh, mask: one(v.mask), cmask: one(v.cmask), solid: one(v.solid), rgb: one(v.rgb, 3, true), lum: one(v.lum, 1, true), dome: one(v.dome), height: one(v.height, 1, true) };
+  return { ...v, w: nw, h: nh, aspect: nw / nh, mask: one(v.mask), cmask: one(v.cmask), solid: one(v.solid), rgb: one(v.rgb, 3, true), lum: one(v.lum, 1, true), dome: one(v.dome), height: one(v.height, 1, true), depth: one(v.depth, 1, true) };
 }
 /**
  * Ground-line fit: views of one object share a pixel scale, so instead of stretching each cropped view to fill,
@@ -211,6 +211,102 @@ export function fitViews(views) {
     if (tw >= v.w && th >= v.h) out[k] = padView(v, tw, th, k === 'top' ? 'bottom' : 'center');
   }
   return out;
+}
+/**
+ * Depth carving (3+ views). Silhouettes cannot see dents, so the hull fills every concavity. Each real view that
+ * carries an estimated depth map is fitted to the hull's own first-hit depth (scale, offset and tilt, ignoring the
+ * rays where depth says "deeper"), and where the fitted depth lies clearly behind the hull the voxels in front of
+ * it are removed. A voxel is never removed if it is the last one on any real view's ray, so every silhouette
+ * (the "Kept" figures) stays exactly as it was. Views whose depth does not agree with the hull are skipped.
+ */
+function carveDepth(occ, dims, real, p) {
+  const withD = p.aiDepth === false ? [] : real.filter((o) => o.v.depth && !o.ghost);
+  if (!withD.length) return null;
+  const [nx, ny, nz] = dims, id = (i, j, k) => i + nx * (j + ny * k), t = [0, 0, 0], ijk = [0, 0, 0];
+  const strength = p.aiCarve ?? 1;
+  // per real view: how many voxels each of its rays still holds
+  const rays = real.map((o) => { const a = o.aD, b = (a + 1) % 3, c = (a + 2) % 3, n = new Uint16Array(dims[b] * dims[c]); return { a, b, c, n }; });
+  for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) if (occ[id(i, j, k)]) { ijk[0] = i; ijk[1] = j; ijk[2] = k; for (const r of rays) r.n[ijk[r.b] * dims[r.c] + ijk[r.c]]++; }
+  for (const r of rays) r.n0 = r.n.slice();
+  const solve = (A, y) => { // 4x4 Gauss-Jordan
+    const n = 4, M = A.map((r, i) => [...r, y[i]]);
+    for (let c = 0; c < n; c++) {
+      let pv = c; for (let r = c + 1; r < n; r++) if (Math.abs(M[r][c]) > Math.abs(M[pv][c])) pv = r;
+      if (Math.abs(M[pv][c]) < 1e-9) return null;
+      [M[c], M[pv]] = [M[pv], M[c]];
+      for (let r = 0; r < n; r++) if (r !== c) { const f = M[r][c] / M[c][c]; for (let k = c; k <= n; k++) M[r][k] -= f * M[c][k]; }
+    }
+    return M.map((r, i) => r[n] / M[i][i]);
+  };
+  const report = {}; let total = 0;
+  for (const o of withD) {
+    const a = o.aD, b = (a + 1) % 3, c = (a + 2) % 3, nb = dims[b], nc = dims[c], na = dims[a], NR = nb * nc;
+    const first = new Int16Array(NR).fill(-1), run = new Uint16Array(NR), X = new Float32Array(NR), U = new Float32Array(NR), V = new Float32Array(NR);
+    const at = (ib, ic, s) => { ijk[a] = o.sD > 0 ? s : na - 1 - s; ijk[b] = ib; ijk[c] = ic; return id(ijk[0], ijk[1], ijk[2]); };
+    const { w, h, mask, depth } = o.v;
+    for (let ib = 0; ib < nb; ib++) for (let ic = 0; ic < nc; ic++) {
+      let s = 0; while (s < na && !occ[at(ib, ic, s)]) s++;
+      if (s >= na) continue;
+      t[0] = (ijk[0] + 0.5) / nx; t[1] = (ijk[1] + 0.5) / ny; t[2] = (ijk[2] + 0.5) / nz;
+      const [u, v] = uvOf(o, t), pi = pix(o, u, v), px = pi % w, py = (pi - px) / w;
+      // skip the outline itself: depth there is a blend with the backdrop
+      if (!mask[pi] || px < 1 || py < 1 || px >= w - 1 || py >= h - 1 || !mask[pi - 1] || !mask[pi + 1] || !mask[pi - w] || !mask[pi + w]) continue;
+      let e = s; while (e < na && occ[at(ib, ic, e)]) e++;
+      const r = ib * nc + ic; first[r] = s; run[r] = e - s; X[r] = 1 - depth[pi]; U[r] = u - 0.5; V[r] = v - 0.5;
+    }
+    // robust fit: first ~ ca*X + cb + cu*U + cv*V, dropping rays the depth puts well behind the hull
+    const thr = Math.max(1.5, 0.03 * na), wgt = new Uint8Array(NR); let m = 0;
+    for (let r = 0; r < NR; r++) if (first[r] >= 0) { wgt[r] = 1; m++; }
+    if (m < 40) { report[o.key] = 'few'; continue; }
+    let co = null;
+    for (let it = 0; it < 3; it++) {
+      const A = [[0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0], [0, 0, 0, 0]], y = [0, 0, 0, 0];
+      for (let r = 0; r < NR; r++) if (wgt[r]) { const f = [X[r], 1, U[r], V[r]]; for (let i = 0; i < 4; i++) { y[i] += f[i] * first[r]; for (let j = 0; j < 4; j++) A[i][j] += f[i] * f[j]; } }
+      for (let i = 0; i < 4; i++) A[i][i] += 1e-6;
+      co = solve(A, y); if (!co) break;
+      const res = []; for (let r = 0; r < NR; r++) if (first[r] >= 0) res.push(Math.abs(co[0] * X[r] + co[1] + co[2] * U[r] + co[3] * V[r] - first[r]));
+      res.sort((p1, p2) => p1 - p2); const lim = Math.max(thr, 2.5 * res[Math.floor(res.length / 2)]);
+      for (let r = 0; r < NR; r++) if (first[r] >= 0) wgt[r] = co[0] * X[r] + co[1] + co[2] * U[r] + co[3] * V[r] - first[r] > lim ? 0 : 1;
+    }
+    if (!co || !(co[0] > 0)) { report[o.key] = 'flat'; continue; }
+    // does depth explain the hull? correlation of the depth term with the hull depth (tilt removed) over the kept rays
+    let sx = 0, sy = 0, sxx = 0, syy = 0, sxy = 0, k = 0;
+    for (let r = 0; r < NR; r++) if (wgt[r]) { const x = X[r], yv = first[r] - co[2] * U[r] - co[3] * V[r]; sx += x; sy += yv; sxx += x * x; syy += yv * yv; sxy += x * yv; k++; }
+    const corr = (k * sxy - sx * sy) / Math.sqrt(Math.max(1e-9, (k * sxx - sx * sx) * (k * syy - sy * sy)));
+    if (!(corr >= 0.55) || k < m * 0.5) { report[o.key] = `skip ${corr.toFixed(2)}`; continue; }
+    const extra = new Float32Array(NR);
+    for (let r = 0; r < NR; r++) if (first[r] >= 0) extra[r] = co[0] * X[r] + co[1] + co[2] * U[r] + co[3] * V[r] - first[r];
+    // 1) propose: per ray, how deep the depth map says to cut
+    const cut = new Uint16Array(NR), mark = new Uint8Array(nx * ny * nz);
+    for (let ib = 0; ib < nb; ib++) for (let ic = 0; ic < nc; ic++) {
+      const r = ib * nc + ic; if (first[r] < 0) continue;
+      // agree with the neighbours: use the smaller of the 3x3 mean and the ray's own value
+      let s = 0, cnt = 0;
+      for (let db = -1; db <= 1; db++) for (let dc = -1; dc <= 1; dc++) { const B = ib + db, C = ic + dc; if (B < 0 || C < 0 || B >= nb || C >= nc || first[B * nc + C] < 0) continue; s += extra[B * nc + C]; cnt++; }
+      const ex = Math.min(extra[r], s / cnt) * strength;
+      if (ex < 2) continue;
+      cut[r] = Math.floor(Math.min(ex, run[r] * 0.5, na * 0.3));
+      for (let d = 0; d < cut[r]; d++) mark[at(ib, ic, first[r] + d)] = 1;
+    }
+    // 2) veto: a cut that would empty (or nearly empty) another view's ray contradicts that view's outline, so every
+    //    proposed voxel on such a ray is given back. Cutting voxel by voxel instead would leave loose strands.
+    const rem = rays.map((ry) => new Uint16Array(ry.n.length));
+    const each = (fn) => { for (let k = 0; k < nz; k++) for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) { const q = id(i, j, k); if (mark[q]) { ijk[0] = i; ijk[1] = j; ijk[2] = k; fn(q); } } };
+    each(() => { rays.forEach((ry, x) => { rem[x][ijk[ry.b] * dims[ry.c] + ijk[ry.c]]++; }); });
+    each((q) => { for (let x = 0; x < rays.length; x++) { const ry = rays[x], ri = ijk[ry.b] * dims[ry.c] + ijk[ry.c]; if (ry.n[ri] - rem[x][ri] < Math.max(1, Math.ceil(ry.n0[ri] * 0.3))) { mark[q] = 0; break; } } });
+    // 3) cut each ray only as far as its unbroken run of surviving marks
+    let n = 0;
+    for (let ib = 0; ib < nb; ib++) for (let ic = 0; ic < nc; ic++) {
+      const r = ib * nc + ic;
+      for (let d = 0; d < cut[r]; d++) {
+        const q = at(ib, ic, first[r] + d); if (!mark[q]) break;
+        occ[q] = 0; n++;
+        for (const ry of rays) ry.n[ijk[ry.b] * dims[ry.c] + ijk[ry.c]]--;
+      }
+    }
+    report[o.key] = n; total += n;
+  }
+  return { total, views: report };
 }
 /** 1-D signed distance along a row: + inside (distance to nearest empty), - outside. */
 function sdf1(m, n) {
@@ -268,16 +364,18 @@ export function buildVoxels(views0, p) {
   const { real, all } = lists;
   if (!real.length) throw new Error('Add at least a front image');
   const packAt = (o, idx) => (Math.round(o.v.rgb[idx * 3] * 255) << 16) | (Math.round(o.v.rgb[idx * 3 + 1] * 255) << 8) | Math.round(o.v.rgb[idx * 3 + 2] * 255);
-  const t = [0, 0, 0];
+  const t = [0, 0, 0]; let carved = null;
   if (!hasDepthViews(views)) {
     // ----- extrusion (1-2 views): GazPrash-style flat / silhouette-biased / greyscale (height map) depth -----
     const F = real.find((o) => o.key === 'front'), B = real.find((o) => o.key === 'back');
     const need = Math.max(1, Math.ceil(p.fusion * real.length - 1e-6));
     const prof = (o, idx) => {
       if (!o) return null;
-      if (p.depthMode === 'bias') return Math.pow(o.v.dome[idx], p.bias);
-      if (p.depthMode === 'height') { let h = o.v.height ? o.v.height[idx] : o.v.lum[idx]; if (p.invert) h = 1 - h; return p.minDepth + (1 - p.minDepth) * h; }
-      return 1;
+      // estimated depth (when the view carries it) turns the slab into a relief: nearer parts stand prouder
+      const ai = p.aiDepth !== false && o.v.depth && !o.v.height ? o.v.depth[idx] : -1, rel = ai < 0 ? 1 : 0.4 + 0.6 * ai;
+      if (p.depthMode === 'bias') return Math.pow(o.v.dome[idx], p.bias) * rel;
+      if (p.depthMode === 'height') { if (ai >= 0) return p.minDepth + (1 - p.minDepth) * ai; let h = o.v.height ? o.v.height[idx] : o.v.lum[idx]; if (p.invert) h = 1 - h; return p.minDepth + (1 - p.minDepth) * h; }
+      return rel;
     };
     for (let j = 0; j < ny; j++) for (let i = 0; i < nx; i++) {
       t[0] = (i + 0.5) / nx; t[1] = (j + 0.5) / ny; t[2] = 0.5;
@@ -325,6 +423,7 @@ export function buildVoxels(views0, p) {
       if (holes >= 2) occ[q] = 0;
     }
     shapeRows(occ, [nx, ny, nz], real, p);
+    carved = carveDepth(occ, [nx, ny, nz], real, p);
     // colour: each view paints the first voxel its ray hits (that face points at the camera)
     const dims = [nx, ny, nz], ijk = [0, 0, 0];
     const painters = all.some((o) => !o.v.shapeOnly) ? all.filter((o) => !o.v.shapeOnly) : all;
@@ -361,7 +460,7 @@ export function buildVoxels(views0, p) {
   let count = 0; for (let q = 0; q < N; q++) count += occ[q];
   if (!count) throw new Error('The views do not overlap. Check that each image shows the same object, cropped to it, and the right side.');
   const vox = { dims: [nx, ny, nz], occ, col, face, size: p.size / ny };
-  vox.check = keptCheck(vox, real);
+  vox.check = keptCheck(vox, real); if (carved) vox.carved = carved;
   return vox;
 }
 
@@ -638,12 +737,13 @@ function boxBlur(a, w, h, r, passes = 2) {
 /** Foundry front map for one view, in metres: D * lumaWeight * depthScale + dome * inflate, blurred. */
 function frontMap(o, p, W) {
   const { w, h, mask } = o.v, n = w * h;
-  const D = Float32Array.from(o.v.height || o.v.lum);
-  if (p.invert) for (let i = 0; i < n; i++) D[i] = 1 - D[i];
+  const ai = !o.v.height && p.aiDepth !== false ? o.v.depth : null; // estimated depth stands in for a height map
+  const D = Float32Array.from(o.v.height || ai || o.v.lum);
+  if (p.invert && !ai) for (let i = 0; i < n; i++) D[i] = 1 - D[i];
   let lo = Infinity, hi = -Infinity;
   for (let i = 0; i < n; i++) if (mask[i]) { if (D[i] < lo) lo = D[i]; if (D[i] > hi) hi = D[i]; }
   if (!(hi > lo)) { lo = 0; hi = 1; }
-  const lumW = o.v.height ? 1 : p.lumaWeight, dS = p.depthScale * W, inf = p.inflate * W;
+  const lumW = o.v.height ? 1 : ai ? Math.max(1, p.lumaWeight * 2.5) : p.lumaWeight, dS = p.depthScale * W, inf = p.inflate * W;
   let f = new Float32Array(n);
   for (let i = 0; i < n; i++) f[i] = Math.max(0, Math.min(1, (D[i] - lo) / (hi - lo))) * lumW * dS + o.v.dome[i] * inf;
   f = boxBlur(f, w, h, Math.round(p.blur), 2);
